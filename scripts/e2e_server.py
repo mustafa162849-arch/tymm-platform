@@ -57,7 +57,8 @@ def main() -> None:
                      auth_secret=b"e2e-secret-e2e-secret", teacher_invite="e2e-davet",
                      mailer=FileMailer(Path(os.environ.get("E2E_MAIL_DIR", "/tmp/tymm-e2e-mail"))),
                      public_url=f"http://127.0.0.1:{port}",
-                     paytr=PayTR(PayTRConfig("e2e-mid", "e2e-key", "e2e-salt", test_mode=True), fake_paytr_post), paywall=False)
+                     paytr=PayTR(PayTRConfig("e2e-mid", "e2e-key", "e2e-salt", test_mode=True), fake_paytr_post), paywall=False,
+                     register_limit=10_000)
     c = TestClient(app)
     for template in ("frac_add_diff", "eq_two_step"):
         for seed in range(1, 7):

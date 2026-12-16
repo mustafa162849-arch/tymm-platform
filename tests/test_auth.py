@@ -327,3 +327,40 @@ def test_logout_all_revokes_every_session(env):
     assert c.post("/auth/logout-all", headers=h1).status_code == 200
     assert c.get("/auth/me", headers=h1).status_code == 401 and c.get("/auth/me", headers=h2).status_code == 401
     assert c.post("/auth/login", json={"email": "a@x.com", "password": PW}).status_code == 200
+
+
+# ---------------- güvenlik denetimi: kayıt sınırı, KVKK, başlıklar ----------------
+def test_register_rate_limited_per_ip(store):
+    app = create_app(clock=Clock(), editor_key="k", store=store, auth=True, auth_secret=b"s" * 32,
+                     mailer=OutboxSender(), public_url="https://tymm.test", register_limit=3)
+    c = TestClient(app)
+    for i in range(3):
+        assert c.post("/auth/register", json={"role": "veli", "email": f"v{i}@x.com", "password": PW,
+                                              "name": "V"}).status_code == 201
+    r = c.post("/auth/register", json={"role": "veli", "email": "v9@x.com", "password": PW, "name": "V"})
+    assert r.status_code == 429
+    spoof = c.post("/auth/register", headers={"X-Forwarded-For": "9.9.9.9"},
+                   json={"role": "veli", "email": "v8@x.com", "password": PW, "name": "V"})
+    assert spoof.status_code == 429                              # sahte başlık sınırı aşamaz
+
+
+def test_security_headers_hsts_and_body_limit(env):
+    c, _, _ = env
+    assert "max-age" in c.get("/healthz").headers["strict-transport-security"]
+    big = c.post("/auth/login", content=b"x" * (300 * 1024), headers={"content-type": "application/json"})
+    assert big.status_code == 413
+
+
+def test_export_and_delete_account(env):
+    c, _, _ = env
+    lid, h = student(c, "a@x.com", 2000, "Ada")
+    ex = c.get("/auth/me/export", headers=h)
+    assert ex.status_code == 200 and ex.json()["hesap"]["id"] == lid and "hash" not in ex.text.lower()
+    assert c.request("DELETE", "/auth/me", json={"password": "yanlis-parola-1"}, headers=h).status_code == 403
+    assert c.request("DELETE", "/auth/me", json={"password": PW}, headers=h).json() == {"silindi": True}
+    assert c.get("/auth/me", headers=h).status_code == 401                       # oturum düştü
+    assert c.post("/auth/login", json={"email": "a@x.com", "password": PW}).status_code == 401
+    student(c, "a@x.com", 2000, "Yeni")                                          # e-posta yeniden kullanılabilir
+    _gid, hg = reg(c, "veli", "g@x.com", "Veli")
+    assert c.get("/auth/me/export", headers=hg).json()["cocuklar"] == []
+    assert c.request("DELETE", "/auth/me", json={"password": PW}, headers=hg).status_code == 200

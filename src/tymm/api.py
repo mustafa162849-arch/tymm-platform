@@ -17,6 +17,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
@@ -152,6 +153,13 @@ class AttemptIn(BaseModel):
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,}$")
 
 
+MAX_BODY = 256 * 1024          # JSON uçları için istek gövdesi üst sınırı
+
+
+class DeleteAccountIn(BaseModel):
+    password: str = Field(max_length=authn.MAX_PASSWORD)
+
+
 class RegisterIn(BaseModel):
     role: Literal["ogrenci", "veli", "ogretmen"]
     email: str = Field(max_length=254)
@@ -226,6 +234,7 @@ def create_app(
     paytr: PayTR | None = None,
     plans: dict[str, Plan] | None = None,
     paywall: bool | None = None,
+    register_limit: int | None = None,
     public_url: str | None = None,
     store: Store | None = None,
     author: ItemAuthor | None = None,
@@ -250,10 +259,17 @@ def create_app(
         log.warning("TYMM_AUTH_SECRET yok: oturumlar bu süreçle sınırlı (yeniden başlatınca herkes çıkış yapar)")
     signer = authn.Signer(secret, lambda: clock().timestamp())
     limiter = authn.LoginLimiter(lambda: clock().timestamp())
+    reg_limiter = authn.LoginLimiter(lambda: clock().timestamp(), max_fails=register_limit or int(os.environ.get("TYMM_REGISTER_PER_HOUR", "20")),
+                                    window=3600)      # IP başına saatlik kayıt sınırı
     mail: MailSender = mailer if mailer is not None else sender_from_env()
     base_url = (public_url if public_url is not None else os.environ.get("TYMM_PUBLIC_URL", "http://localhost:8000")
                 ).rstrip("/")
     invite = teacher_invite if teacher_invite is not None else os.environ.get("TYMM_TEACHER_INVITE", "")
+    def _client_ip(request: Request) -> str:
+        """İstemci adresi: yalnızca sunucunun çözdüğü bağlantı adresi (uvicorn --proxy-headers
+        güvenilir ara sunucudan gelen X-Forwarded-For'u zaten işler); istemcinin yazdığı başlığa güvenilmez."""
+        return request.client.host if request.client else "127.0.0.1"
+
     own_key_prefixes = ("/editor", "/tutors", "/sos/")          # kendi anahtarlarıyla korunur
     public = ("/plans", "/paytr/callback", "/odeme/tamam", "/odeme/basarisiz", "/healthz", "/auth/login", "/auth/register", "/auth/verify-email", "/auth/password-reset/request",
               "/auth/password-reset/confirm", "/curriculum/nodes", "/app", "/docs", "/openapi.json")
@@ -298,7 +314,15 @@ def create_app(
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        try:
+            too_big = int(request.headers.get("content-length", "0")) > MAX_BODY
+        except ValueError:
+            too_big = True
+        if too_big:
+            return Response("istek çok büyük", status_code=413, media_type="text/plain; charset=utf-8")
         resp = await call_next(request)
+        if base_url.startswith("https://"):
+            resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         if request.url.path.startswith("/app"):
@@ -361,9 +385,13 @@ def create_app(
                 "hesap": _account_out(cr)}
 
     @app.post("/auth/register", status_code=201)
-    def register(body: RegisterIn) -> dict[str, object]:
+    def register(body: RegisterIn, request: Request) -> dict[str, object]:
         if not auth_on:
             raise HTTPException(404, "kimlik doğrulama kapalı")
+        ip_key = f"reg|{_client_ip(request)}"
+        if reg_limiter.blocked(ip_key):
+            raise HTTPException(429, "Bu adresten çok fazla kayıt denemesi. Daha sonra tekrar dene.")
+        reg_limiter.fail(ip_key)          # her deneme sayılır (davet kodu tahmini ve toplu kayıt için)
         email = body.email.strip().lower()
         if not EMAIL_RE.match(email):
             raise HTTPException(422, "e-posta geçersiz")
@@ -396,7 +424,7 @@ def create_app(
         if not auth_on:
             raise HTTPException(404, "kimlik doğrulama kapalı")
         email = body.email.strip().lower()
-        lk = f"{email}|{request.client.host if request.client else ''}"
+        lk = f"{email}|{_client_ip(request)}"
         if limiter.blocked(lk):
             raise HTTPException(429, "Çok fazla hatalı deneme. 15 dakika sonra tekrar dene.")
         cr = db.credentials(email)
@@ -413,6 +441,41 @@ def create_app(
         if cr is None:
             raise HTTPException(401, "hesap yok")
         return _account_out(cr)
+
+    @app.get("/auth/me/export")
+    def export_me(request: Request) -> dict[str, object]:
+        """KVKK veri taşınabilirliği: hesabın ve bağlı öğrenme verisinin tamamı."""
+        c = _session(request)
+        cr = db.account(c.sub)
+        if cr is None:
+            raise HTTPException(401, "hesap yok")
+        out: dict[str, object] = {"hesap": _account_out(cr), "olusturma": clock().isoformat()}
+        if cr.role == "ogrenci":
+            l = db.get_learner(cr.account_id)
+            out["ogrenme"] = jsonable_encoder(l)
+            out["feynman"] = jsonable_encoder(db.list_feynman(cr.account_id))
+            out["odevler"] = jsonable_encoder(db.learner_assignments(cr.account_id))
+        elif cr.role == "veli":
+            out["cocuklar"] = db.guardian_children(cr.account_id)
+            out["siparisler"] = jsonable_encoder(db.list_orders(cr.account_id))
+        return dict(jsonable_encoder(out))
+
+    @app.delete("/auth/me")
+    def delete_me(body: DeleteAccountIn, request: Request) -> dict[str, object]:
+        """KVKK silme hakkı: parola onayıyla hesabı anonimleştirir; oturumlar düşer."""
+        c = _session(request)
+        cr = db.account(c.sub)
+        if cr is None:
+            raise HTTPException(401, "hesap yok")
+        key = f"del|{c.sub}"
+        if limiter.blocked(key):
+            raise HTTPException(429, "Çok fazla hatalı deneme. 15 dakika sonra tekrar dene.")
+        if not authn.verify_password(body.password, cr.password_hash):
+            limiter.fail(key)
+            raise HTTPException(403, "Parola hatalı.")
+        limiter.ok(key)
+        db.delete_account(cr.account_id, clock())
+        return {"silindi": True}
 
     @app.post("/auth/verify-email/send")
     def verify_send(request: Request) -> dict[str, object]:
@@ -1248,10 +1311,6 @@ def create_app(
         now = clock()
         return {"aktif": until is not None and until > now, "bitis": until.isoformat() if until else None,
                 "ucretsiz_sinir": FREE_DAILY_ATTEMPTS if paywall_on else None}
-
-    def _client_ip(request: Request) -> str:
-        fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-        return fwd or (request.client.host if request.client else "127.0.0.1")
 
     def _order_out(o: Order) -> dict[str, object]:
         return {"id": o.id, "ogrenci_id": o.learner_id, "plan": o.plan_code, "tutar_tl": billing.tl(o.amount_kurus),

@@ -332,6 +332,18 @@ class PostgresStore:
                 raise NotFound(aid)
             self._audit(conn, "oturumlar_iptal", "account", au, None, None)
 
+    def delete_account(self, aid: str, at: datetime) -> None:
+        au = _uuid(aid)
+        with self._tx() as conn:
+            r = None if au is None else conn.execute(
+                "UPDATE account SET status = 'silindi', deleted_at = %s, email = NULL, password_hash = NULL, "
+                "display_name = 'Silinmiş hesap', birth_year = NULL, auth_epoch = auth_epoch + 1 "
+                "WHERE id = %s AND status <> 'silindi' AND role IN ('ogrenci','veli','ogretmen') RETURNING id",
+                (at, au)).fetchone()
+            if r is None:
+                raise NotFound(aid)
+            self._audit(conn, "hesap_silindi", "account", au, None, None)
+
     def mark_verified(self, aid: str, at: datetime) -> None:
         au = _uuid(aid)
         with self._tx() as conn:
