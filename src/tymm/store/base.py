@@ -18,6 +18,7 @@ from ..pipeline import ContentRecord
 
 if TYPE_CHECKING:
     from ..diagnostic import DiagnosticSession
+    from ..exam import ExamSession
     from ..feynman.session import FeynmanSession
     from ..sos.session import SosSession, Tutor
 
@@ -345,6 +346,25 @@ class Store(Protocol):
     def mutate_diagnostic(self, lid: str, did: str, fn: Callable[[DiagnosticSession], T]) -> T:
         """Kilitler, fn'yi uygular, durumu yazar. Yeni cevaplar attempt (context='tani') ve yanılgılı olanlar hata
         defteri olarak eklenir; oturum bu çağrıda tamamlandıysa ölçülen ÖÇ'lerin ustalığı yazılır."""
+        ...
+
+    # Deneme sınavı / konu testi
+    def create_exam(self, lid: str, make: Callable[[str, int], ExamSession]) -> ExamSession:
+        """make(sınav_id, sınıf) sınavı kurar. Açık sınav varsa Conflict; NotFound, ConsentRequired atar."""
+        ...
+
+    def get_exam(self, lid: str, eid: str) -> ExamSession | None: ...
+
+    def open_exam(self, lid: str) -> ExamSession | None: ...
+
+    def list_exams(self, lid: str, limit: int = 50) -> list[ExamSession]:
+        """Öğrencinin sınavları, yeniden eskiye."""
+        ...
+
+    def mutate_exam(self, lid: str, eid: str, fn: Callable[[ExamSession], T],
+                    update: Callable[[Mastery, bool], None]) -> T:
+        """Kilitler, fn'yi uygular, durumu yazar. Sınav bu çağrıda tamamlandıysa cevaplanan her soru attempt
+        (context='deneme') olur, ustalığa update ile işlenir; yanlışlar hata defterine yazılır."""
         ...
 
     # SOS

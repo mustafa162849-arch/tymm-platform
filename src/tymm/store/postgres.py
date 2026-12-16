@@ -21,6 +21,9 @@ from psycopg_pool import ConnectionPool
 
 from ..billing import entitlement_end
 from ..diagnostic import DiagnosticSession, from_json, mastery_writes, to_json
+from ..exam import ExamSession
+from ..exam import from_json as exam_from_json
+from ..exam import to_json as exam_to_json
 from ..feynman.session import (
     FeynmanSession,
     Turn,
@@ -660,6 +663,109 @@ class PostgresStore:
                          "WHERE id = %s", (d.status, Jsonb(to_json(d)), d.active_ms, d.completed_at, du))
             return out
 
+    # ---------------- deneme / konu testi ----------------
+    _EXAM_COLS = "SELECT id, learner_id, status, started_at, completed_at, state FROM exam_session "
+
+    @staticmethod
+    def _exam(r: tuple[Any, ...]) -> ExamSession:
+        return exam_from_json(str(r[0]), str(r[1]), r[2], r[3], r[4], r[5])
+
+    def create_exam(self, lid: str, make: Callable[[str, int], ExamSession]) -> ExamSession:
+        with self._tx() as conn:
+            sid, status = self._lock_learner(conn, lid)
+            if status != "aktif":
+                raise ConsentRequired(lid)
+            grade = conn.execute("SELECT grade FROM learner_profile WHERE account_id = %s", (sid,)).fetchone()
+            assert grade is not None
+            eid = uuid.uuid4()
+            e = make(str(eid), int(grade[0]))
+            e.learner_id = str(sid)
+            try:
+                with conn.transaction():
+                    conn.execute("INSERT INTO exam_session(id, tenant_id, learner_id, kind, status, state, started_at, "
+                                 "completed_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                                 (eid, self._tenant, sid, e.kind, e.status, Jsonb(exam_to_json(e)), e.started_at,
+                                  e.completed_at))
+            except psycopg.errors.UniqueViolation as exc:
+                raise Conflict("açık sınav var") from exc
+            return e
+
+    def get_exam(self, lid: str, eid: str) -> ExamSession | None:
+        lu, eu = _uuid(lid), _uuid(eid)
+        if lu is None or eu is None:
+            return None
+        with self._tx() as conn:
+            r = conn.execute(self._EXAM_COLS + "WHERE id = %s AND learner_id = %s", (eu, lu)).fetchone()
+            return self._exam(r) if r else None
+
+    def open_exam(self, lid: str) -> ExamSession | None:
+        lu = _uuid(lid)
+        if lu is None:
+            return None
+        with self._tx() as conn:
+            r = conn.execute(self._EXAM_COLS + "WHERE learner_id = %s AND status = 'devam'", (lu,)).fetchone()
+            return self._exam(r) if r else None
+
+    def list_exams(self, lid: str, limit: int = 50) -> list[ExamSession]:
+        lu = _uuid(lid)
+        if lu is None:
+            return []
+        with self._tx() as conn:
+            rows = conn.execute(self._EXAM_COLS + "WHERE learner_id = %s ORDER BY started_at DESC LIMIT %s",
+                                (lu, limit)).fetchall()
+            return [self._exam(r) for r in rows]
+
+    def mutate_exam(self, lid: str, eid: str, fn: Callable[[ExamSession], T],
+                    update: Callable[[Mastery, bool], None]) -> T:
+        eu = _uuid(eid)
+        with self._tx() as conn:
+            learner, status = self._lock_learner(conn, lid)
+            r = None if eu is None else conn.execute(
+                self._EXAM_COLS + "WHERE id = %s AND learner_id = %s FOR UPDATE", (eu, learner)).fetchone()
+            if r is None:
+                raise NotFound(eid)
+            if status != "aktif":
+                raise ConsentRequired(lid)
+            e = self._exam(r)
+            was_open = e.status == "devam"
+            out = fn(e)
+            if was_open and e.status == "tamamlandi" and e.completed_at is not None:
+                at = e.completed_at
+                written = 0
+                for q in e.questions:
+                    if q.chosen is None:
+                        continue
+                    row = conn.execute(
+                        f"SELECT v.id, i.node_id, v.payload, o.id, o.misconception_id FROM item i {_LATEST} "
+                        "JOIN item_option o ON o.item_version_id = v.id AND o.position = %s "
+                        "WHERE i.content_key = %s", (q.chosen, q.item_id)).fetchone()
+                    if row is None:          # soru arşivlendi / şık yok: puanlanır ama ustalığa yazılmaz
+                        continue
+                    vid, node, payload, oid, mis = row
+                    correct = q.chosen == item_from_json(payload["item"]).answer_index
+                    try:
+                        with conn.transaction():
+                            aid = conn.execute(
+                                "INSERT INTO attempt(tenant_id, learner_id, item_version_id, context, "
+                                "chosen_option_id, correct, duration_ms, at) VALUES (%s,%s,%s,'deneme',%s,%s,%s,%s) "
+                                "RETURNING id", (self._tenant, learner, vid, oid, correct, q.ms, at)).fetchone()
+                    except psycopg.errors.RaiseException as exc:
+                        raise ConsentRequired(exc.diag.message_primary or str(exc)) from exc
+                    assert aid is not None
+                    m = self._lock_mastery(conn, learner, node)
+                    update(m, correct)
+                    self._upsert_mastery(conn, learner, node, m, "deneme", at)
+                    if not correct:
+                        conn.execute("INSERT INTO error_notebook_entry(tenant_id, learner_id, attempt_id, reason, "
+                                     "misconception_id) VALUES (%s,%s,%s,%s,%s)",
+                                     (self._tenant, learner, aid[0], "yanilgi" if mis else "bilinmiyor", mis))
+                    written += 1
+                self._audit(conn, "sinav_tamamlandi", "exam_session", eu, None,
+                            {"tur": e.kind, "soru": len(e.questions), "cevap": written})
+            conn.execute("UPDATE exam_session SET status = %s, state = %s, completed_at = %s WHERE id = %s",
+                         (e.status, Jsonb(exam_to_json(e)), e.completed_at, eu))
+            return out
+
     # ---------------- SOS ----------------
     _SOS_COLS = ("SELECT s.id, s.learner_id, n.code, s.status, s.created_at, s.tutor_id, s.escalated_at, "
                  "s.assigned_at, s.closed_at, s.state FROM sos_session s "
@@ -745,7 +851,7 @@ class PostgresStore:
             return []
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT a.at, CASE a.context WHEN 'tani' THEN 'tani' ELSE 'calisma' END, n.code, i.content_key, "
+                "SELECT a.at, CASE a.context WHEN 'tani' THEN 'tani' WHEN 'deneme' THEN 'deneme' ELSE 'calisma' END, n.code, i.content_key, "
                 "a.duration_ms, a.correct FROM attempt a JOIN item_version v ON v.id = a.item_version_id "
                 "JOIN item i ON i.id = v.item_id JOIN curriculum_node n ON n.id = i.node_id "
                 "WHERE a.learner_id = %(l)s AND a.at >= %(s)s AND a.at < %(u)s "

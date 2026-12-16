@@ -3,6 +3,7 @@ import { ApiError, api, setToken, setUnauthorizedHandler, type Account, type Log
 import { href, useRoute, type Route } from "./router";
 import { Auth } from "./screens/Auth";
 import { Diagnostic } from "./screens/Diagnostic";
+import { Exam } from "./screens/Exam";
 import { Feynman } from "./screens/Feynman";
 import { Lesson } from "./screens/Lesson";
 import { Guardian } from "./screens/Guardian";
@@ -20,6 +21,7 @@ const NAV: { route: Route; label: string; icon: string }[] = [
   { route: { name: "bugun" }, label: "Bugün", icon: "🏠" },
   { route: { name: "ders", node: null }, label: "Ders", icon: "🎬" },
   { route: { name: "soru" }, label: "Soru", icon: "✏️" },
+  { route: { name: "deneme", id: null }, label: "Deneme", icon: "📝" },
   { route: { name: "sos" }, label: "SOS", icon: "🆘" },
   { route: { name: "ilerleme" }, label: "İlerleme", icon: "📈" },
 ];
@@ -91,6 +93,7 @@ export function App() {
     case "tani": screen = <Diagnostic lid={account.id} />; break;
     case "feynman": screen = <Feynman key={route.node ?? ""} lid={account.id} node={route.node} nodes={nodes} />; break;
     case "sos": screen = <Sos lid={account.id} />; break;
+    case "deneme": screen = <Exam lid={account.id} id={route.id} nodes={nodes} grade={account.sinif ?? null} />; break;
     case "ilerleme": screen = <Progress lid={account.id} />; break;
     default: screen = <Today lid={account.id} names={names} />;
   }

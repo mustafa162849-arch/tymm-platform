@@ -387,3 +387,72 @@ test("çözümlü soru: ipucu merdiveni, adım adım iki yol, şık açıklamas�
   await expect(page.getByText("Anladın mı? Kontrol sorusu 2 / 3")).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test("LGS denemesi: süre, optik form, işaretleme, yenilemede kalıcılık, teslim, karne ve yanlışları tekrar", async ({ page }) => {
+  const errors = watch(page);
+  await signup(page, "Öğrenci", "Deniz");
+  await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
+  await page.getByRole("link", { name: "Deneme", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Deneme ve test" })).toBeVisible();
+  await page.getByRole("button", { name: "Denemeyi başlat" }).click();
+
+  await expect(page.getByRole("timer")).toContainText(/(39|40):\d\d/);
+  const optik = page.getByRole("navigation", { name: "Soru listesi" }).getByRole("button");
+  await expect(optik).toHaveCount(20);
+  await page.getByRole("group", { name: "Şıklar" }).getByRole("button").nth(1).click();
+  await expect(optik.nth(0)).toHaveAccessibleName("Soru 1, cevap B");
+  await page.getByRole("button", { name: "Sonraki →" }).click();
+  await page.getByRole("button", { name: /Sonra bakacağım/ }).click();
+  await expect(optik.nth(1)).toHaveAccessibleName("Soru 2, boş, işaretli");
+  await optik.nth(2).click();
+  await page.getByRole("group", { name: "Şıklar" }).getByRole("button").nth(0).click();
+  await expect(page.getByText("2/20 cevaplandı · 1 işaretli")).toBeVisible();
+
+  await page.reload();                                               // kaldığı yerden sürer
+  await expect(optik.nth(0)).toHaveAccessibleName("Soru 1, cevap B");
+  await expect(optik.nth(1)).toHaveAccessibleName("Soru 2, boş, işaretli");
+  await page.getByRole("button", { name: "Sınavı bitir" }).first().click();
+  await expect(page.getByText("18 boş, 1 işaretli soru var.", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Evet, bitir" }).click();
+
+  await expect(page.getByRole("heading", { name: "LGS Matematik Denemesi: sonuç" })).toBeVisible();
+  await expect(page.getByLabel("Özet")).toContainText("Net");
+  await expect(page.getByText("Boş").first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Konu bazında" })).toBeVisible();
+  await page.getByRole("tab", { name: /Boşlar \(18\)/ }).click();
+  await expect(page.getByRole("article")).toHaveCount(18);
+  await expect(page.getByRole("article").first().getByText(/Doğru cevap:/)).toBeVisible();
+  await page.getByRole("button", { name: /Yanlış ve boşlarımı tekrar çöz/ }).click();
+  await expect(page.getByText(/^Yanlışlarını tekrar çöz/)).toBeVisible();
+  await expect(optik.count()).resolves.toBeGreaterThanOrEqual(18);
+
+  await page.getByRole("link", { name: "Deneme", exact: true }).click();
+  await expect(page.getByRole("heading", { name: /Yarım kalan/ })).toBeVisible();
+  await expect(page.getByRole("link", { name: /LGS Matematik Denemesi/ })).toBeVisible();    // geçmiş listesi
+  expect(errors).toEqual([]);
+});
+
+test("konu testi: konu seçimi, tümünü cevapla, zayıf nokta planı ve ders bağlantısı", async ({ page }) => {
+  const errors = watch(page);
+  await signup(page, "Öğrenci", "Ece");
+  await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
+  await page.goto("/app/#/deneme");
+  await page.getByLabel("Soru sayısı").selectOption("5");
+  await page.getByLabel("Kesirlerde çarpma").check();
+  await page.getByRole("button", { name: "Testi başlat (1 konu)" }).click();
+  await expect(page.getByRole("timer")).toContainText(/07:\d\d/);       // 5 × 90 sn
+  for (let i = 0; i < 5; i++) {
+    await page.getByRole("navigation", { name: "Soru listesi" }).getByRole("button").nth(i).click();
+    await page.getByRole("group", { name: "Şıklar" }).getByRole("button").nth(3).click();
+  }
+  await expect(page.getByText("5/5 cevaplandı")).toBeVisible();
+  await page.getByRole("button", { name: "Sınavı bitir" }).first().click();
+  await page.getByRole("button", { name: "Evet, bitir" }).click();
+  await expect(page.getByRole("heading", { name: /Konu testi: Kesirlerde çarpma: sonuç/ })).toBeVisible();
+  const net = Number((await page.getByLabel("Özet").locator(".accent strong").textContent()) ?? "x");
+  expect(Number.isFinite(net)).toBe(true);
+  if (await page.getByRole("heading", { name: "Zayıf noktaların ve çalışma planın" }).isVisible()) {
+    await expect(page.getByRole("link", { name: "Dersi izle" }).first()).toBeVisible();
+  }
+  expect(errors).toEqual([]);
+});
