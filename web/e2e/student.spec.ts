@@ -323,3 +323,36 @@ test("parola sıfırlama: bağlantıyla yeni parola, eski parola ve eski oturum 
   await other.getByRole("button", { name: "Giriş yap", exact: true }).last().click();
   await expect(other.getByRole("heading", { name: "Bugün" })).toBeVisible();
 });
+
+test("yeni öğrenci gerçek içerik görür: Bugün görevleri, ders videosu, soru ve tanılama", async ({ page }) => {
+  const errors = watch(page);
+  await signup(page, "Öğrenci", "Elif");
+  await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
+  await expect(page.getByRole("note").filter({ hasText: "Taslak program" })).toBeVisible();
+  await expect(page.locator(".task").first()).toBeVisible();           // plan boş değil
+
+  await page.getByRole("link", { name: "Ders", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Ders videoları" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "6. sınıf (senin sınıfın)" })).toBeVisible();
+  await page.getByRole("link", { name: "Kesirlerde çarpma dersini izle" }).click();
+  await expect(page.getByTestId("anlatim")).toContainText("Kesirlerde çarpma");
+  await page.getByRole("button", { name: "İleri" }).click();
+  await page.getByRole("button", { name: "İleri" }).click();
+  await expect(page.getByTestId("denklem")).toBeVisible();
+  await page.getByRole("button", { name: "Oynat" }).click();
+  await expect(page.getByRole("button", { name: "Duraklat" })).toBeVisible();
+  await page.getByRole("button", { name: "Duraklat" }).click();
+  while (await page.getByRole("button", { name: "İleri" }).isEnabled()) await page.getByRole("button", { name: "İleri" }).click();
+  await expect(page.getByRole("link", { name: "Şimdi soru çöz" })).toBeVisible();
+
+  await page.getByRole("link", { name: "Soru", exact: true }).click();
+  const options = page.getByRole("group", { name: "Şıklar" }).getByRole("button");
+  await expect(options).toHaveCount(4);
+  await options.nth(1).click();
+  await expect(page.locator(".feedback")).toBeVisible();
+
+  await page.goto("/app/#/tani");
+  await page.getByRole("button", { name: /Başla|başla/ }).first().click();
+  await expect(page.getByRole("group", { name: "Şıklar" }).getByRole("button")).toHaveCount(4);
+  expect(errors).toEqual([]);
+});

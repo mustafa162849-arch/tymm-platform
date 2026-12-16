@@ -87,6 +87,23 @@ def test_bootstrap_loads_official_curriculum_file(admin_db, tmp_path):
         s.close()
 
 
+def test_bootstrap_loads_draft_program_and_seeds_published_content(admin_db, tmp_path):
+    """Boş veritabanından kurulum: taslak program grafı yüklenir, katalog yayına alınır, ikinci çalıştırma eklemez."""
+    from tymm.content.seeding import catalog, seed_content
+    from tymm.deploy import bootstrap
+    from tymm.store.postgres import PostgresStore
+
+    out = bootstrap(admin_db, tmp_path / "st", env=_env(admin_db))
+    s = PostgresStore(out["TYMM_DATABASE_URL"], out["TYMM_TENANT_ID"], max_size=2)
+    try:
+        assert len(s.graph.nodes) >= 40 and all(n.source_ref.startswith("TASLAK") for n in s.graph.nodes.values())
+        assert seed_content(s) == len(catalog()["sorular"])
+        assert len(s.published_items()) == len(catalog()["sorular"])
+        assert seed_content(s) == 0
+    finally:
+        s.close()
+
+
 def test_bootstrap_works_with_restricted_admin_and_state_loss(admin_db, tmp_path):
     """Yönetilen veritabanı (Render): yönetici süper kullanıcı değil. Disk kaybında yeniden başlatma parolayı yenileyebilmeli."""
     import psycopg

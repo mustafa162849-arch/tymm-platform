@@ -4,6 +4,7 @@ import { href, useRoute, type Route } from "./router";
 import { Auth } from "./screens/Auth";
 import { Diagnostic } from "./screens/Diagnostic";
 import { Feynman } from "./screens/Feynman";
+import { Lesson } from "./screens/Lesson";
 import { Guardian } from "./screens/Guardian";
 import { GuardianGate } from "./screens/GuardianGate";
 import { Practice } from "./screens/Practice";
@@ -17,6 +18,7 @@ import { AccountMenu, ErrorBox, Loading, VerifyBanner } from "./ui";
 
 const NAV: { route: Route; label: string; icon: string }[] = [
   { route: { name: "bugun" }, label: "Bugün", icon: "🏠" },
+  { route: { name: "ders", node: null }, label: "Ders", icon: "🎬" },
   { route: { name: "soru" }, label: "Soru", icon: "✏️" },
   { route: { name: "sos" }, label: "SOS", icon: "🆘" },
   { route: { name: "ilerleme" }, label: "İlerleme", icon: "📈" },
@@ -85,6 +87,7 @@ export function App() {
   let screen;
   switch (route.name) {
     case "soru": screen = <Practice lid={account.id} names={names} />; break;
+    case "ders": screen = <Lesson node={route.node} grade={account.sinif ?? null} />; break;
     case "tani": screen = <Diagnostic lid={account.id} />; break;
     case "feynman": screen = <Feynman key={route.node ?? ""} lid={account.id} node={route.node} nodes={nodes} />; break;
     case "sos": screen = <Sos lid={account.id} />; break;
@@ -98,6 +101,9 @@ export function App() {
         <a href={href({ name: "bugun" })} className="brand">TYMM</a>
         <AccountMenu name={`Merhaba, ${account.ad}`} onLogout={logout} />
       </header>
+      {nodes.some((n) => n.taslak) && (
+        <p className="draft-note" role="note">Taslak program: konular ve sorular resmî TYMM metniyle henüz uzman doğrulamasından geçmedi.</p>
+      )}
       <div id="icerik"><VerifyBanner account={account} />{screen}</div>
       <nav className="tabs" aria-label="Ana menü">
         {NAV.map((n) => (

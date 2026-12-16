@@ -72,7 +72,12 @@ export function Today({ lid, names }: { lid: string; names: Record<string, strin
                       <strong>{k.label}{t.dugum ? `: ${names[t.dugum] ?? t.dugum}` : ""}</strong>
                       <p className="muted">{t.dk} dk · {t.neden}</p>
                     </div>
-                    <a className="button" href={taskHref(t)} aria-label={`${k.label} görevine başla`}>Başla</a>
+                    <span className="actions">
+                      {t.tur === "yeni_konu" && t.dugum && (
+                        <a className="button" href={href({ name: "ders", node: t.dugum })} aria-label={`${names[t.dugum] ?? t.dugum} dersini izle`}>Dersi izle</a>
+                      )}
+                      <a className="button" href={taskHref(t)} aria-label={`${k.label} görevine başla`}>Başla</a>
+                    </span>
                   </li>
                 );
               })}

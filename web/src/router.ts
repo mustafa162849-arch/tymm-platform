@@ -6,6 +6,7 @@ export type Route =
   | { name: "soru" }
   | { name: "tani" }
   | { name: "feynman"; node: string | null }
+  | { name: "ders"; node: string | null }
   | { name: "sos" }
   | { name: "ilerleme" }
   | { name: "eposta-dogrula"; token: string }
@@ -18,6 +19,7 @@ export function parse(hash: string): Route {
     case "soru": return { name: "soru" };
     case "tani": return { name: "tani" };
     case "feynman": return { name: "feynman", node: q.get("dugum") };
+    case "ders": return { name: "ders", node: q.get("dugum") };
     case "sos": return { name: "sos" };
     case "ilerleme": return { name: "ilerleme" };
     case "eposta-dogrula": return { name: "eposta-dogrula", token: q.get("t") ?? "" };
@@ -27,6 +29,7 @@ export function parse(hash: string): Route {
 }
 
 export function href(r: Route): string {
+  if ((r.name === "ders" || r.name === "feynman") && r.node) return `#/${r.name}?dugum=${encodeURIComponent(r.node)}`;
   if (r.name === "feynman" && r.node) return `#/feynman?dugum=${encodeURIComponent(r.node)}`;
   if (r.name === "eposta-dogrula" || r.name === "sifre-sifirla") return `#/${r.name}?t=${encodeURIComponent(r.token)}`;
   return `#/${r.name}`;
