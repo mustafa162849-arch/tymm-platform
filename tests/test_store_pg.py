@@ -177,3 +177,41 @@ def test_feynman_concurrent_turns_bonus_applied_once(pg_db, tenant):
     assert spy.get_feynman(lid, s.id) is None and spy.list_feynman(lid) == []
     spy.close()
     store.close()
+
+
+def test_diagnostic_double_submit_records_one_attempt(pg_db, tenant):
+    from tymm import diagnostic as dx
+
+    store = PostgresStore(pg_db[1], tenant, max_size=8)
+    c = TestClient(create_app(clock=lambda: NOW, editor_key="k", store=store))
+    iid = publish(c)
+    lid = store.create_learner("A", 6, 2000, True, NOW).id
+    pub = store.published_items()
+
+    def make(did: str, grade: int) -> dx.DiagnosticSession:
+        d = dx.start(did, lid, grade, store.graph, NOW)
+        dx.select_next(d, pub, NOW)
+        return d
+
+    d = store.create_diagnostic(lid, make)
+    assert d.pending_item == iid
+    item = pub[0]
+    results: list[str] = []
+
+    def submit() -> None:
+        try:
+            store.mutate_diagnostic(lid, d.id, lambda s: dx.record(s, store.graph, item, 0, 5, NOW))
+            results.append("ok")
+        except dx.WrongItem:
+            results.append("tekrar")
+
+    threads = [threading.Thread(target=submit) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == ["ok"] + ["tekrar"] * 4
+    with psycopg.connect(pg_db[0]) as conn:
+        n = conn.execute("SELECT count(*) FROM attempt WHERE learner_id = %s AND context = 'tani'", (lid,)).fetchone()
+    assert n is not None and n[0] == 1
+    store.close()

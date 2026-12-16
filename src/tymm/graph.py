@@ -129,15 +129,22 @@ def remediation_plan(
     threshold: float = 0.8,
     min_weight: float = 0.3,
     max_depth: int = 3,
+    max_grade_drop: int | None = None,
 ) -> list[str]:
     """Hedef düğüm için, yeterince öğrenilmemiş önkoşulları önce olacak şekilde sıralar.
 
     Bilinmeyen (mastery'de olmayan) düğüm 0 sayılır. `max_depth` önkoşul zincirinde
-    en fazla kaç seviye geriye gidileceğini sınırlar (öğrenciyi çok geriye atmamak için).
+    en fazla kaç seviye geriye gidileceğini sınırlar (öğrenciyi çok geriye atmamak için);
+    `max_grade_drop` hedefin sınıfından en çok kaç sınıf aşağıdaki önkoşula inileceğini sınırlar.
     """
     if target not in graph.nodes:
         raise GraphError(f"bilinmeyen hedef: {target}")
     needed: set[str] = set()
+    tg = graph.nodes[target].grade
+
+    def too_far(n: str) -> bool:
+        g = graph.nodes[n].grade
+        return max_grade_drop is not None and tg is not None and g is not None and tg - g > max_grade_drop
 
     def walk(n: str, depth: int) -> None:
         if mastery.get(n, 0.0) >= threshold or n in needed:
@@ -146,7 +153,8 @@ def remediation_plan(
         if depth >= max_depth:
             return
         for e in graph.prerequisites(n, min_weight):
-            walk(e.src, depth + 1)
+            if not too_far(e.src):
+                walk(e.src, depth + 1)
 
     walk(target, 0)
     return graph.topological_order(needed)

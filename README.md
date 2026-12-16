@@ -60,6 +60,18 @@ imzası ister. Sağlayıcı arızası 502, kapıları geçemeyen taslak 422 dön
 - Rubrikler yalnız tohum düğümler için var ve ÖRNEK içeriktir; model tabanlı değerlendirici aynı
   `FeynmanEvaluator` arayüzüyle, Türkçe eval setiyle doğrulandıktan sonra eklenecek. Ses girişi yok.
 
+## Tanılama ve önkoşul geri izleme
+`POST /learners/{id}/diagnostics` sınıf düzeyindeki ÖÇ'leri önkoşul merkeziliğine göre sıralar ve ilk soruyu
+verir; `POST .../answers` cevabı alıp sonraki soruyu ya da sonucu döner; `POST .../pause` duraklatır.
+- Tanılamada öğrenme geçişi yok (transit=0), şans olasılığı şık sayısından. En az 2 madde sonrası p > 0,85
+  "biliyor", p < 0,25 "bilmiyor" ("burada yeni bir başlangıç yapacağız"), 4 maddede karar yoksa "kararlı değil".
+  Toplam en çok 25 madde / 25 dakika. Aynı oturumda madde tekrar sunulmaz, aynı anda tek açık oturum.
+- "Bilmiyor" çıkan ÖÇ'nün ağırlığı >= 0,3 önkoşulları kuyruğun önüne alınır (en çok 3 sınıf geri).
+- Cevaplar `attempt` (context='tani') ve yanılgılı olanlar hata defterine yazılır; tamamlanınca ölçülen ÖÇ'lerin
+  başlangıç ustalığı kaydedilir. Sonuçta yanılgı profili ve her eksik ÖÇ için öğrenme yolu döner
+  (`GET .../learning-path?target=`).
+- IRT/Fisher bilgisiyle madde seçimi kalibrasyon verisi gelince (Faz 5); şimdilik sunulmamış ilk madde.
+
 ## Henüz OLMAYANLAR
 - Program grafı ÖRNEK tohumdur (`seed.py`); resmî TYMM metni ve uzman doğrulaması gerekir.
 - Öğrenci/veli/editör kimlik doğrulaması yok (editör anahtarı var). Veli onayı şimdilik beyan

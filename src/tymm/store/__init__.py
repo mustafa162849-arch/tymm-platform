@@ -1,5 +1,6 @@
 from .base import (
            AttemptOutcome,
+    Conflict,
            ConsentRequired,
            ErrorEntry,
            InvalidChoice,
@@ -10,5 +11,5 @@ from .base import (
 )
 from .memory import InMemoryStore
 
-__all__ = ["AttemptOutcome", "ConsentRequired", "ErrorEntry", "InMemoryStore", "InvalidChoice", "Learner",
+__all__ = ["AttemptOutcome", "Conflict", "ConsentRequired", "ErrorEntry", "InMemoryStore", "InvalidChoice", "Learner",
            "Mastery", "NotFound", "Store"]
