@@ -152,3 +152,11 @@ ve sıfırlama jetonları anında düşer (her istekte hesap kaydıyla karşıla
 - Kiracı süreç başına sabittir (`TYMM_TENANT_ID`); istek başına kiracı kimlik doğrulamayla gelecek.
 - Sınır kuralları (`boundary_rule`) hâlâ koddan okunur; tablo dolduruluyor değil.
 - Canlı ders, deneme, ödeme, video, IRT, program diff: sonraki fazlar.
+
+## Animasyonlu ders videosu (içerik fabrikası)
+
+`python -m tymm.video build content/videos/tek-adimli-denklem.json --out cikti/` — senaryo (JSON) → **matematik kapısı**
+(ardışık denklemler SymPy ile denk değilse video üretilmez) → seslendirme → görüntü → mp4 + WebVTT altyazı.
+- Görüntü: Manim kuruluysa hareketli sahne (`pip install manim`), değilse ffmpeg ile slayt (her zaman çalışır).
+- Ses: `TYMM_TTS_CMD="espeak-ng -v tr -f {text_file} -w {out}"` (veya piper); yoksa sessiz ses. Süreler sesin gerçek süresinden gelir.
+- `--check-only` yalnız senaryo ve matematiği doğrular. Çıktılar içerik editöründen yayına alınır (render sunucuda çalışmaz).

@@ -1,0 +1,11 @@
+{
+  "node_id": "eq_one_step",
+  "title": "Tek adımlı denklem",
+  "beats": [
+    {"narration": "Bir denklem, iki tarafı dengede duran bir terazi gibidir. Dengeyi bozmadan x'i yalnız bırakacağız."},
+    {"narration": "İşte denklemimiz: x artı beş eşittir on iki.", "equation": "x + 5 = 12"},
+    {"narration": "x'in yanındaki beşi yok etmek için iki taraftan da beş çıkarırız. Terazi dengede kalır.", "equation": "x + 5 - 5 = 12 - 5"},
+    {"narration": "Sadeleştirince x eşittir yedi bulunur.", "equation": "x = 7"},
+    {"narration": "Kontrol edelim: x yerine yedi koyunca yedi artı beş on iki eder. Çözüm doğru."}
+  ]
+}
