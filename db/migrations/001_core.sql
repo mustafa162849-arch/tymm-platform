@@ -1,7 +1,7 @@
 -- TYMM platform, Faz 1 çekirdek şema (PostgreSQL 16)
 -- Kapsam: kimlik/KVKK, program grafı, içerik yaşam döngüsü, öğrenci katmanı, bildirim, denetim.
 -- Faz 4'te eklenecek: canlı ders, SOS, deneme, ödeme tabloları.
-BEGIN;
+-- İşlem sınırı tymm.db.migrate tarafından çizilir (dosya + kayıt tek işlemde).
 
 CREATE TABLE tenant (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -344,5 +344,3 @@ BEGIN
     EXECUTE format('CREATE POLICY tenant_isolation ON %I USING (tenant_id = current_tenant()) WITH CHECK (tenant_id = current_tenant())', t);
   END LOOP;
 END $$;
-
-COMMIT;
