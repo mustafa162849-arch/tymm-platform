@@ -11,6 +11,7 @@ from typing import TypeVar
 
 from ..billing import entitlement_end
 from ..diagnostic import DiagnosticSession, mastery_writes
+from ..exam import ExamSession
 from ..feynman.session import FeynmanSession, Turn
 from ..graph import CurriculumGraph
 from ..learner.notify import Notification
@@ -47,6 +48,7 @@ class InMemoryStore:
         self._sent: dict[tuple[str, date], int] = {}
         self._feynman: dict[str, FeynmanSession] = {}
         self._diag: dict[str, DiagnosticSession] = {}
+        self._exams: dict[str, ExamSession] = {}
         self._sos: dict[str, SosSession] = {}
         self._tutors: dict[str, Tutor] = {}
         self._guardians: dict[str, set[str]] = {}                    # öğrenci -> bağlı veliler
@@ -310,6 +312,68 @@ class InMemoryStore:
                     assert work.completed_at is not None
                     self._log_mastery(lid, node, p, work.completed_at)
             self._diag[did] = work
+            return out
+
+    def create_exam(self, lid: str, make: Callable[[str, int], ExamSession]) -> ExamSession:
+        with self._lock:
+            l = self._learners.get(lid)
+            if l is None:
+                raise NotFound(lid)
+            if not l.active:
+                raise ConsentRequired(lid)
+            if any(e.learner_id == lid and e.status == "devam" for e in self._exams.values()):
+                raise Conflict("açık sınav var")
+            e = make(str(uuid.uuid4()), l.grade)
+            self._exams[e.id] = e
+            return copy.deepcopy(e)
+
+    def get_exam(self, lid: str, eid: str) -> ExamSession | None:
+        with self._lock:
+            e = self._exams.get(eid)
+            return copy.deepcopy(e) if e and e.learner_id == lid else None
+
+    def open_exam(self, lid: str) -> ExamSession | None:
+        with self._lock:
+            e = next((e for e in self._exams.values() if e.learner_id == lid and e.status == "devam"), None)
+            return copy.deepcopy(e) if e else None
+
+    def list_exams(self, lid: str, limit: int = 50) -> list[ExamSession]:
+        with self._lock:
+            mine = sorted((e for e in self._exams.values() if e.learner_id == lid), key=lambda e: e.started_at,
+                          reverse=True)
+            return [copy.deepcopy(e) for e in mine[:limit]]
+
+    def mutate_exam(self, lid: str, eid: str, fn: Callable[[ExamSession], T],
+                    update: Callable[[Mastery, bool], None]) -> T:
+        with self._lock:
+            l = self._learners.get(lid)
+            e = self._exams.get(eid)
+            if l is None or e is None or e.learner_id != lid:
+                raise NotFound(eid)
+            if not l.active:
+                raise ConsentRequired(lid)
+            work = copy.deepcopy(e)
+            was_open = work.status == "devam"
+            out = fn(work)
+            if was_open and work.status == "tamamlandi":
+                at = work.completed_at
+                assert at is not None
+                for q in work.questions:
+                    rec = self._contents.get(q.item_id)
+                    if q.chosen is None or rec is None or q.chosen >= len(rec.item.options):
+                        continue
+                    item = rec.item
+                    correct = q.chosen == item.answer_index
+                    m = copy.deepcopy(l.mastery.get(item.node_id, Mastery()))
+                    update(m, correct)
+                    l.mastery[item.node_id] = m
+                    self._log_mastery(lid, item.node_id, m.p, at)
+                    self._activity.setdefault(lid, []).append(
+                        Activity(at, "deneme", item.node_id, item.id, q.ms, correct))
+                    if not correct:
+                        l.errors.append(ErrorEntry(item.id, item.node_id, item.options[q.chosen].misconception))
+                l.last_activity = at
+            self._exams[eid] = work
             return out
 
     def create_sos(self, lid: str, make: Callable[[str], SosSession]) -> SosSession:

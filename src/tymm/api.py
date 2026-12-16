@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from . import auth as authn
 from . import billing, live, panels
 from . import diagnostic as dx
+from . import exam as ex
 from .author import AuthorError, ItemAuthor, author_from_env, build_request, generate_with_author
 from .billing import PaymentError, PayTR, PayTRConfig, Plan
 from .content.feedback import explain, hint_ladder
@@ -115,6 +116,21 @@ class DiagnosticAnswerIn(BaseModel):
     item_id: str = Field(min_length=1, max_length=200)
     chosen_index: int = Field(ge=0, le=9)
     duration_ms: int = Field(ge=0, le=3_600_000)
+
+
+class ExamStartIn(BaseModel):
+    tur: Literal["lgs", "konu", "yanlis"]
+    dugumler: list[str] = Field(default_factory=list, max_length=ex.TOPIC_MAX_NODES)
+    soru_sayisi: int = Field(10, ge=ex.TOPIC_MIN, le=ex.TOPIC_MAX)
+    sureli: bool = True
+    kaynak_sinav: str | None = Field(None, max_length=64)
+
+
+class ExamAnswerIn(BaseModel):
+    sira: int = Field(ge=0, le=99)
+    chosen_index: int | None = Field(None, ge=0, le=9)
+    isaretli: bool | None = None
+    sure_ms: int = Field(0, ge=0, le=3_600_000)
 
 
 class SosIn(BaseModel):
@@ -1198,7 +1214,11 @@ def create_app(
         l = active_learner(lid)
         now = clock()
         due, errs, new = _tasks(l, now)
-        plan = planner.daily_plan(minutes, due, errs, new[:2], _feynman_task(l, now))
+        weekly: list[planner.Task] = []
+        if l.grade >= ex.LGS_GRADE and not any(x.kind == "lgs" and x.started_at > now - timedelta(days=7)
+                                               for x in db.list_exams(l.id, 10)):
+            weekly = [planner.Task("deneme", None, ex.LGS_MINUTES, "haftalık LGS denemesi: netini takip et")]
+        plan = planner.daily_plan(minutes, due, errs, new[:2] + weekly, _feynman_task(l, now))
         days_missed = (now.date() - l.last_activity.date()).days if l.last_activity else 0
         out: dict[str, object] = {
             "kapasite_dk": plan.capacity_minutes, "not": plan.note,
@@ -1467,6 +1487,211 @@ def create_app(
     @app.get("/odeme/basarisiz", response_class=HTMLResponse)
     def pay_fail() -> HTMLResponse:
         return _return_page("Ödeme tamamlanamadı. Kartından para çekilmedi; tekrar deneyebilirsin.")
+
+    # ---------------- deneme sınavı / konu testi ----------------
+    FREE_EXAMS_PER_WEEK = 1
+
+    def _exam_update(now: datetime) -> Callable[[Mastery, bool], None]:
+        def update(m: Mastery, correct: bool) -> None:
+            m.p = bkt.update(m.p, correct)
+            m.stability = srs.update_stability(m.stability, correct)
+            m.last = now
+        return update
+
+    def _exam_items(e: ex.ExamSession) -> dict[str, Item]:
+        """Sınavın soruları; sonradan arşivlenen soru da karnede görünür."""
+        out: dict[str, Item] = {}
+        for q in e.questions:
+            rec = db.get_content(q.item_id)
+            if rec is not None:
+                out[q.item_id] = rec.item
+        return out
+
+    def _exam_summary(e: ex.ExamSession, by_id: dict[str, Item] | None = None) -> dict[str, object]:
+        out: dict[str, object] = {"id": e.id, "tur": e.kind, "baslik": e.title, "durum": e.status,
+                                  "soru_sayisi": len(e.questions), "baslangic": e.started_at.isoformat(),
+                                  "bitis": e.completed_at.isoformat() if e.completed_at else None}
+        if e.status == "tamamlandi":
+            out.update(ex.summary(e, by_id if by_id is not None else _exam_items(e)))
+        return out
+
+    def _exam_out(e: ex.ExamSession, now: datetime) -> dict[str, object]:
+        by_id = _exam_items(e)
+        done = e.status == "tamamlandi"
+        qs: list[dict[str, object]] = []
+        for k, q in enumerate(e.questions):
+            it = by_id.get(q.item_id)
+            if it is None:
+                continue
+            row: dict[str, object] = {"sira": k, "item_id": it.id, "stem": it.stem, "options": [o.text for o in it.options],
+                                      "dugum": it.node_id, "zorluk": it.difficulty,
+                                      "yeni_nesil": it.context_mode == "functional",
+                                      "secilen": q.chosen, "isaretli": q.flagged, "sure_ms": q.ms}
+            if done:
+                row["dogru_index"] = it.answer_index
+                row["durum"] = "bos" if q.chosen is None else ("dogru" if q.chosen == it.answer_index else "yanlis")
+                row["cozum"] = explain(it, q.chosen)
+            qs.append(row)
+        out: dict[str, object] = {
+            "id": e.id, "tur": e.kind, "baslik": e.title, "durum": e.status, "sure_ms": e.duration_ms,
+            "kalan_ms": e.remaining_ms(now) if e.status == "devam" else None,
+            "baslangic": e.started_at.isoformat(), "bitis_nedeni": e.finish_reason,
+            "cevaplanan": sum(1 for q in e.questions if q.chosen is not None), "sorular": qs}
+        if done:
+            texts = {c: m.description for c, m in MISCONCEPTIONS.items()}
+            rep = ex.report(e, by_id, graph, texts)
+            l = get_learner(e.learner_id)
+            pm = {n: v.p for n, v in l.mastery.items()}
+            ls = lesson_catalog()
+            plan = []
+            for n in rep["zayif"]:
+                m = l.mastery.get(n)
+                path = [x for x in remediation_plan(graph, pm, n, threshold=MASTERY_THRESHOLD) if x != n] \
+                    if n in graph.nodes else []
+                plan.append({"dugum": n, "ad": graph.nodes[n].name if n in graph.nodes else n,
+                             "ustalik": round(m.p, 4) if m else None, "ders": n in ls,
+                             "once": [{"dugum": x, "ad": graph.nodes[x].name} for x in path[-3:]],
+                             "sonraki_tekrar": srs.next_review(m.last, m.stability).isoformat()
+                             if m and m.last else None})
+            rep["calisma_plani"] = plan
+            out["sonuc"] = rep
+        return out
+
+    def _exam_call(lid: str, eid: str, fn: Callable[[ex.ExamSession], object]) -> ex.ExamSession:
+        now = clock()
+
+        def apply(e: ex.ExamSession) -> ex.ExamSession:
+            fn(e)
+            return e
+        try:
+            return db.mutate_exam(lid, eid, apply, _exam_update(now))
+        except NotFound as exc:
+            raise HTTPException(404, "sınav yok") from exc
+        except ex.ExamClosed as exc:
+            raise HTTPException(409, "sınav tamamlandı") from exc
+        except ConsentRequired as exc:
+            raise HTTPException(403, "veli onayı bekleniyor: veri işlenemez") from exc
+
+    def _fresh(lid: str, e: ex.ExamSession | None) -> ex.ExamSession | None:
+        """Süresi dolan açık sınavı (kimse istek atmasa da) okunurken teslim eder."""
+        now = clock()
+        if e is not None and e.status == "devam" and e.deadline is not None \
+                and now > e.deadline + timedelta(milliseconds=ex.GRACE_MS):
+            return _exam_call(lid, e.id, lambda x: ex.expire_if_due(x, now))
+        return e
+
+    def _open_exam(lid: str) -> ex.ExamSession | None:
+        e = _fresh(lid, db.open_exam(lid))
+        return e if e is not None and e.status == "devam" else None
+
+    @app.get("/learners/{lid}/exams")
+    def exams_list(lid: str) -> dict[str, object]:
+        l = active_learner(lid)
+        now = clock()
+        cur = _open_exam(l.id)
+        past = [x for x in db.list_exams(l.id, 30) if x.status == "tamamlandi"]
+        free_left = None
+        if paywall_on and not _entitled(l.id, now):
+            week = sum(1 for x in db.list_exams(l.id, 30) if x.started_at > now - timedelta(days=7))
+            free_left = max(0, FREE_EXAMS_PER_WEEK - week)
+        return {"acik": _exam_summary(cur) if cur else None, "gecmis": [_exam_summary(x) for x in past],
+                "ucretsiz_kalan": free_left,
+                "bicimler": {"lgs": {"soru": ex.LGS_QUESTIONS, "dakika": ex.LGS_MINUTES, "sinif": ex.LGS_GRADE},
+                             "konu": {"en_az": ex.TOPIC_MIN, "en_cok": ex.TOPIC_MAX, "konu_en_cok": ex.TOPIC_MAX_NODES,
+                                      "soru_basi_sn": ex.PER_QUESTION_MS // 1000},
+                             "net_kurali": f"{ex.WRONG_PENALTY} yanlış 1 doğruyu götürür"}}
+
+    @app.post("/learners/{lid}/exams", status_code=201)
+    def exam_start(lid: str, body: ExamStartIn) -> dict[str, object]:
+        l = active_learner(lid)
+        now = clock()
+        if _open_exam(l.id) is not None:
+            raise HTTPException(409, "Açık bir sınavın var: önce onu bitir ya da vazgeç.")
+        if paywall_on and not _entitled(l.id, now) and sum(
+                1 for x in db.list_exams(l.id, 30) if x.started_at > now - timedelta(days=7)) >= FREE_EXAMS_PER_WEEK:
+            raise HTTPException(402, "Bu haftaki ücretsiz deneme hakkın doldu. Aboneliği velin başlatabilir.")
+        published = db.published_items()
+        seen: Counter[str] = Counter(a.item_id for a in db.activity(
+            l.id, now - timedelta(days=60), now + timedelta(microseconds=1)) if a.item_id)
+        rng = secrets.SystemRandom()
+        try:
+            if body.tur == "lgs":
+                items = ex.build_lgs(published, graph, seen, rng)
+                title, meta = "LGS Matematik Denemesi", {}
+            elif body.tur == "konu":
+                unknown = [n for n in body.dugumler if n not in graph.nodes]
+                if unknown or not body.dugumler:
+                    raise HTTPException(422, "geçersiz konu seçimi")
+                items = ex.build_topic(published, body.dugumler, body.soru_sayisi, seen, rng)
+                names = [graph.nodes[n].name for n in body.dugumler]
+                title = "Konu testi: " + (names[0] if len(names) == 1 else f"{names[0]} +{len(names) - 1}")
+                meta = {"dugumler": body.dugumler}
+            else:
+                prev = db.get_exam(l.id, body.kaynak_sinav or "")
+                if prev is None:
+                    raise HTTPException(404, "kaynak sınav yok")
+                items = ex.build_retry(prev, published)
+                title = f"Yanlışlarını tekrar çöz: {prev.title}"[:120]
+                meta = {}
+        except ex.ExamError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        source = body.kaynak_sinav if body.tur == "yanlis" else None
+        try:
+            e = db.create_exam(l.id, lambda eid, _g: ex.new_session(eid, l.id, body.tur, title, items, now,
+                                                                    timed=body.sureli, source_exam=source, meta=meta))
+        except Conflict as exc:
+            raise HTTPException(409, "Açık bir sınavın var: önce onu bitir ya da vazgeç.") from exc
+        except ConsentRequired as exc:
+            raise HTTPException(403, "veli onayı bekleniyor: veri işlenemez") from exc
+        return _exam_out(e, now)
+
+    @app.get("/learners/{lid}/exams/{eid}")
+    def exam_get(lid: str, eid: str) -> dict[str, object]:
+        active_learner(lid)
+        e = _fresh(lid, db.get_exam(lid, eid))
+        if e is None or e.status == "iptal":
+            raise HTTPException(404, "sınav yok")
+        return _exam_out(e, clock())
+
+    @app.post("/learners/{lid}/exams/{eid}/answers")
+    def exam_answer(lid: str, eid: str, body: ExamAnswerIn) -> dict[str, object]:
+        active_learner(lid)
+        now = clock()
+        cur = db.get_exam(lid, eid)
+        if cur is None:
+            raise HTTPException(404, "sınav yok")
+        if not 0 <= body.sira < len(cur.questions):
+            raise HTTPException(422, "soru yok")
+        rec = db.get_content(cur.questions[body.sira].item_id)
+        n_opt = len(rec.item.options) if rec else 0
+        accepted: list[bool] = []
+        try:
+            e = _exam_call(lid, eid, lambda x: accepted.append(
+                ex.set_answer(x, body.sira, body.chosen_index, body.isaretli, body.sure_ms, n_opt, now)))
+        except ex.ExamError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if accepted and not accepted[0]:
+            raise HTTPException(409, "Süre doldu: sınavın teslim edildi.")
+        return {"sira": body.sira, "secilen": e.questions[body.sira].chosen,
+                "isaretli": e.questions[body.sira].flagged, "kalan_ms": e.remaining_ms(now),
+                "cevaplanan": sum(1 for q in e.questions if q.chosen is not None)}
+
+    @app.post("/learners/{lid}/exams/{eid}/submit")
+    def exam_submit(lid: str, eid: str) -> dict[str, object]:
+        active_learner(lid)
+        now = clock()
+
+        def go(x: ex.ExamSession) -> None:
+            if not ex.expire_if_due(x, now):
+                ex.finish(x, now, "teslim")
+        return _exam_out(_exam_call(lid, eid, go), now)
+
+    @app.post("/learners/{lid}/exams/{eid}/cancel")
+    def exam_cancel(lid: str, eid: str) -> dict[str, str]:
+        active_learner(lid)
+        now = clock()
+        _exam_call(lid, eid, lambda x: ex.cancel(x, now))
+        return {"durum": "iptal"}
 
     # ---------------- canlı ders ----------------
     live_host = os.environ.get("TYMM_LIVE_HOST", "meet.jit.si")

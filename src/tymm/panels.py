@@ -25,7 +25,7 @@ CHANGE_EPS = 0.05               # haftalık değişimde gürültü eşiği
 TRT = timezone(timedelta(hours=3), "TRT")   # Türkiye 2016'dan beri sabit UTC+3 (yaz saati yok)
 
 # Etkin süre üst sınırları (ms): bir soru en fazla 5 dk, Feynman oturumu 20 dk, SOS 30 dk sayılır.
-CAP_MS = {"calisma": 5 * 60_000, "tani": 5 * 60_000, "feynman": 20 * 60_000, "sos": 30 * 60_000}
+CAP_MS = {"calisma": 5 * 60_000, "tani": 5 * 60_000, "feynman": 20 * 60_000, "sos": 30 * 60_000, "deneme": 5 * 60_000}
 MIN_GRADED_FOR_HOUR = 8         # verimli saat önerisi için en az cevap
 MIN_PER_BUCKET = 4
 

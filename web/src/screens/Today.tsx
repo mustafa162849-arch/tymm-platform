@@ -13,6 +13,7 @@ const KIND: Record<string, { label: string; icon: string }> = {
 };
 
 function taskHref(t: PlanTask): string {
+  if (t.tur === "deneme") return href({ name: "deneme", id: null });
   return t.tur === "feynman" ? href({ name: "feynman", node: t.dugum }) : href({ name: "soru" });
 }
 

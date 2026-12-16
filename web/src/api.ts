@@ -165,6 +165,41 @@ export interface Sos {
   ikiz_soru?: Question | null;
 }
 
+export type ExamKind = "lgs" | "konu" | "yanlis";
+export interface ExamTally { soru: number; dogru: number; yanlis: number; bos: number; net: number; basari: number; ort_sure_ms: number }
+export interface ExamSummary extends Partial<ExamTally> {
+  id: string; tur: ExamKind; baslik: string; durum: "devam" | "tamamlandi" | "iptal"; soru_sayisi: number;
+  baslangic: string; bitis: string | null;
+}
+export interface ExamHome {
+  acik: ExamSummary | null; gecmis: ExamSummary[]; ucretsiz_kalan: number | null;
+  bicimler: {
+    lgs: { soru: number; dakika: number; sinif: number };
+    konu: { en_az: number; en_cok: number; konu_en_cok: number; soru_basi_sn: number };
+    net_kurali: string;
+  };
+}
+export interface ExamQuestion {
+  sira: number; item_id: string; stem: string; options: string[]; dugum: string; zorluk: Difficulty; yeni_nesil: boolean;
+  secilen: number | null; isaretli: boolean; sure_ms: number;
+  dogru_index?: number; durum?: "dogru" | "yanlis" | "bos"; cozum?: Explanation;
+}
+export interface ExamNodeRow extends ExamTally { dugum: string; ad: string }
+export interface ExamPlanRow {
+  dugum: string; ad: string; ustalik: number | null; ders: boolean; once: { dugum: string; ad: string }[];
+  sonraki_tekrar: string | null;
+}
+export interface ExamReport extends ExamTally {
+  sure_ms: number; konular: ExamNodeRow[]; zorluk: Record<string, ExamTally>;
+  yanilgilar: { kod: string; sayi: number; metin: string | null }[]; zayif: string[]; calisma_plani: ExamPlanRow[];
+}
+export interface Exam {
+  id: string; tur: ExamKind; baslik: string; durum: "devam" | "tamamlandi"; sure_ms: number | null; kalan_ms: number | null;
+  baslangic: string; bitis_nedeni: "teslim" | "sure" | null; cevaplanan: number; sorular: ExamQuestion[]; sonuc?: ExamReport;
+}
+export interface ExamStart { tur: ExamKind; dugumler?: string[]; soru_sayisi?: number; sureli?: boolean; kaynak_sinav?: string }
+export interface ExamAnswer { sira: number; secilen: number | null; isaretli: boolean; kalan_ms: number | null; cevaplanan: number }
+
 const L = (lid: string) => `/learners/${encodeURIComponent(lid)}`;
 
 export type LiveLessonRow = {
@@ -239,6 +274,13 @@ export const api = {
     request<Diagnostic>("POST", `${L(lid)}/diagnostics/${encodeURIComponent(did)}/answers`, { item_id, chosen_index, duration_ms }),
   diagPause: (lid: string, did: string) =>
     request<{ durum: string; mesaj: string }>("POST", `${L(lid)}/diagnostics/${encodeURIComponent(did)}/pause`),
+  exams: (lid: string) => request<ExamHome>("GET", `${L(lid)}/exams`),
+  examStart: (lid: string, b: ExamStart) => request<Exam>("POST", `${L(lid)}/exams`, b),
+  exam: (lid: string, eid: string) => request<Exam>("GET", `${L(lid)}/exams/${encodeURIComponent(eid)}`),
+  examAnswer: (lid: string, eid: string, b: { sira: number; chosen_index: number | null; isaretli?: boolean; sure_ms: number }) =>
+    request<ExamAnswer>("POST", `${L(lid)}/exams/${encodeURIComponent(eid)}/answers`, b),
+  examSubmit: (lid: string, eid: string) => request<Exam>("POST", `${L(lid)}/exams/${encodeURIComponent(eid)}/submit`),
+  examCancel: (lid: string, eid: string) => request<{ durum: string }>("POST", `${L(lid)}/exams/${encodeURIComponent(eid)}/cancel`),
   feynmanStart: (lid: string, node_id: string) => request<FeynmanSession>("POST", `${L(lid)}/feynman`, { node_id }),
   feynmanTurn: (lid: string, sid: string, text: string, duration_ms: number) =>
     request<FeynmanSession>("POST", `${L(lid)}/feynman/${encodeURIComponent(sid)}/turns`, { text, duration_ms }),
