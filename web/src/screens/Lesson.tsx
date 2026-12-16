@@ -65,7 +65,7 @@ export function Player({ lesson }: { lesson: VideoLesson }) {
         <button type="button" onClick={() => { setPlaying(false); setI((n) => Math.min(total - 1, n + 1)); }} disabled={last}>İleri</button>
       </div>
       {canVoice && (
-        <label className="inline"><input type="checkbox" checked={voice} onChange={(e) => setVoice(e.target.checked)} /> Sesli anlat</label>
+        <label className="voice"><input type="checkbox" checked={voice} onChange={(e) => setVoice(e.target.checked)} /> Sesli anlat</label>
       )}
       {last && <a className="primary button" href={href({ name: "soru" })}>Şimdi soru çöz</a>}
     </section>
