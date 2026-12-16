@@ -10,13 +10,14 @@ import logging
 import os
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from . import diagnostic as dx
+from . import panels
 from .author import AuthorError, ItemAuthor, author_from_env, build_request, generate_with_author
 from .feynman import RUBRICS, FeynmanEvaluator, FeynmanSession, RuleEvaluator, SessionClosed, opening, respond
 from .graph import GraphError, remediation_plan
@@ -27,6 +28,9 @@ from .seed import seed_graph, seed_rules
 from .sos import session as sos
 from .sos.providers import MockRealtime, NoOcr, OcrProvider, ProviderUnavailable, RealtimeProvider
 from .store import (
+    Activity,
+    Assignment,
+    Classroom,
     Conflict,
     ConsentRequired,
     InMemoryStore,
@@ -40,6 +44,7 @@ from .store import (
 
 MASTERY_THRESHOLD = 0.8
 FEYNMAN_REFRESH_DAYS = 30
+MAX_CLASS_SIZE = 60
 log = logging.getLogger("tymm.api")
 
 
@@ -131,9 +136,27 @@ class AttemptIn(BaseModel):
     duration_ms: int = Field(ge=0, le=3_600_000)
 
 
+class ClassroomIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    teacher_name: str = Field(min_length=1, max_length=80)
+    grade: int = Field(ge=1, le=12)
+
+
+class MembersIn(BaseModel):
+    learner_ids: list[str] = Field(min_length=1, max_length=MAX_CLASS_SIZE)
+
+
+class AssignmentIn(BaseModel):
+    node_id: str = Field(min_length=1, max_length=64)
+    due: date
+    n_items: int = Field(default=5, ge=1, le=20)
+    learner_ids: list[str] | None = Field(default=None, max_length=MAX_CLASS_SIZE)
+
+
 def create_app(
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     editor_key: str | None = None,
+    teacher_key: str | None = None,
     store: Store | None = None,
     author: ItemAuthor | None = None,
     feynman_evaluator: FeynmanEvaluator | None = None,
@@ -159,6 +182,12 @@ def create_app(
     def require_editor(x_editor_key: str = Header(default="")) -> None:
         if not key or not hmac.compare_digest(x_editor_key, key):
             raise HTTPException(401, "editör anahtarı geçersiz")
+
+    tkey = teacher_key if teacher_key is not None else os.environ.get("TYMM_TEACHER_KEY", "")
+
+    def require_teacher(x_teacher_key: str = Header(default="")) -> None:
+        if not tkey or not hmac.compare_digest(x_teacher_key, tkey):
+            raise HTTPException(401, "öğretmen anahtarı geçersiz")
 
     def get_learner(lid: str) -> Learner:
         l = db.get_learner(lid)
@@ -267,21 +296,34 @@ def create_app(
     @app.post("/learners/{lid}/guardian-approval")
     def guardian_approval(lid: str) -> dict[str, str]:
         try:
-            db.approve_guardian(lid, clock())
+            gid = db.approve_guardian(lid, clock())
         except NotFound as exc:
             raise HTTPException(404, "öğrenci yok") from exc
-        return {"status": "aktif"}
+        return {"status": "aktif", "veli_id": gid}
 
     @app.get("/learners/{lid}/next-item")
     def next_item(lid: str) -> dict[str, object]:
         l = active_learner(lid)
+        published = db.published_items()
+        by_id = {i.id: i for i in published}
+        assigned = db.learner_assignments(l.id)
+        if assigned:   # öğretmen ödevi önce: en eski son günlü, henüz çözülmemiş soru
+            now = clock()
+            acts = db.activity(l.id, min(a.created_at for a in assigned), now + timedelta(microseconds=1))
+            for a in sorted(assigned, key=lambda a: (a.due, a.created_at)):
+                done = {x.item_id for x in acts if x.at > a.created_at}
+                for iid in a.item_ids:
+                    if iid not in done and iid in by_id:
+                        it = by_id[iid]
+                        return {"item_id": it.id, "stem": it.stem, "options": [o.text for o in it.options],
+                                "kaynak": "odev", "odev_id": a.id}
         ready = [n for n in graph.topological_order(set(graph.nodes))
                  if l.mastery.get(n, Mastery()).p < MASTERY_THRESHOLD]
-        published = db.published_items()
         for node in ready:
             for item in published:
                 if item.node_id == node:
-                    return {"item_id": item.id, "stem": item.stem, "options": [o.text for o in item.options]}
+                    return {"item_id": item.id, "stem": item.stem, "options": [o.text for o in item.options],
+                            "kaynak": "uyarlanabilir"}
         raise HTTPException(404, "yayınlanmış uygun soru yok")
 
     @app.post("/learners/{lid}/attempts")
@@ -712,6 +754,137 @@ def create_app(
                 streak_broken=missed >= 2, days_missed=missed, sent_today=sent_today))
         out = db.deliver_notifications(lid, at.date(), at, compute)
         return [{"tetikleyici": n.trigger, "oncelik": n.priority, "mesaj": n.message, "neden": n.reason} for n in out]
+
+    # ---------------- veli paneli ----------------
+    def _weekly(l: Learner) -> dict[str, object]:
+        now = clock()
+        end = now + timedelta(microseconds=1)
+        week = db.activity(l.id, now - timedelta(days=7), end)
+        prev = db.activity(l.id, now - timedelta(days=14), now - timedelta(days=7))
+        return panels.weekly_report(l, week, prev, db.mastery_at(l.id, now - timedelta(days=7)), graph, now)
+
+    def _child(gid: str, lid: str) -> Learner:
+        # Bağlı olmayan öğrenci için 404: varlığı sızdırılmaz.
+        if lid not in db.guardian_children(gid):
+            raise HTTPException(404, "öğrenci yok")
+        return get_learner(lid)
+
+    @app.get("/guardians/{gid}/children")
+    def guardian_children(gid: str) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        for lid in db.guardian_children(gid):
+            l = db.get_learner(lid)
+            if l is not None:
+                out.append({"id": l.id, "ad": l.name, "sinif": l.grade})
+        return out
+
+    @app.get("/guardians/{gid}/children/{lid}/weekly")
+    def guardian_weekly(gid: str, lid: str) -> dict[str, object]:
+        return _weekly(_child(gid, lid))
+
+    # ---------------- öğretmen paneli ----------------
+    def _class(cid: str) -> Classroom:
+        c = db.get_classroom(cid)
+        if c is None:
+            raise HTTPException(404, "sınıf yok")
+        return c
+
+    def _members(c: Classroom) -> list[Learner]:
+        return [l for l in (db.get_learner(lid) for lid in c.members) if l is not None]
+
+    def _class_out(c: Classroom) -> dict[str, object]:
+        return {"id": c.id, "ad": c.name, "ogretmen": c.teacher_name, "sinif": c.grade,
+                "ogrenciler": c.members, "olusturuldu": c.created_at.isoformat()}
+
+    def _assignment_out(a: Assignment) -> dict[str, object]:
+        return {"id": a.id, "sinif_id": a.classroom_id, "dugum": a.node_id, "ad": graph.nodes[a.node_id].name,
+                "sorular": list(a.item_ids), "son_gun": a.due.isoformat(), "neden": a.reason,
+                "olusturuldu": a.created_at.isoformat()}
+
+    @app.post("/classrooms", status_code=201, dependencies=[Depends(require_teacher)])
+    def create_classroom(body: ClassroomIn) -> dict[str, object]:
+        return _class_out(db.create_classroom(body.name, body.teacher_name, body.grade, clock()))
+
+    @app.get("/classrooms/{cid}", dependencies=[Depends(require_teacher)])
+    def get_classroom(cid: str) -> dict[str, object]:
+        return _class_out(_class(cid))
+
+    @app.post("/classrooms/{cid}/members", dependencies=[Depends(require_teacher)])
+    def add_members(cid: str, body: MembersIn) -> dict[str, object]:
+        c = _class(cid)
+        if len(set(c.members) | set(body.learner_ids)) > MAX_CLASS_SIZE:
+            raise HTTPException(422, f"sınıf en fazla {MAX_CLASS_SIZE} öğrenci olabilir")
+        try:
+            return _class_out(db.add_members(cid, body.learner_ids, clock()))
+        except NotFound as exc:
+            raise HTTPException(404, f"öğrenci yok: {exc.args[0]}") from exc
+
+    @app.get("/classrooms/{cid}/heatmap", dependencies=[Depends(require_teacher)])
+    def class_heatmap(cid: str, nodes: str | None = Query(default=None, max_length=2000)) -> dict[str, object]:
+        c = _class(cid)
+        cols = [n for n in (nodes or "").split(",") if n] or None
+        unknown = [n for n in cols or [] if n not in graph.nodes]
+        if unknown:
+            raise HTTPException(422, f"bilinmeyen düğüm: {unknown[0]}")
+        return panels.heatmap(_members(c), graph, clock(), cols)
+
+    @app.get("/classrooms/{cid}/misconceptions", dependencies=[Depends(require_teacher)])
+    def class_misconceptions(cid: str) -> list[dict[str, object]]:
+        return panels.class_misconceptions(_members(_class(cid)))
+
+    @app.post("/classrooms/{cid}/assignments", status_code=201, dependencies=[Depends(require_teacher)])
+    def create_assignment(cid: str, body: AssignmentIn) -> dict[str, object]:
+        c = _class(cid)
+        now = clock()
+        if body.node_id not in graph.nodes:
+            raise HTTPException(404, "düğüm yok")
+        if body.due < now.date():
+            raise HTTPException(422, "son gün geçmişte olamaz")
+        items = [i.id for i in db.published_items() if i.node_id == body.node_id][: body.n_items]
+        if not items:
+            raise HTTPException(409, "bu kazanım için yayında soru yok")
+        if body.learner_ids is not None:
+            targets, reason = sorted(set(body.learner_ids)), "öğretmen seçimi"
+        else:
+            targets = panels.assignment_targets(_members(c), body.node_id)
+            reason = f"ustalık {panels.MASTERY_THRESHOLD:.0%} altında"
+        if not targets:
+            raise HTTPException(409, "hedef öğrenci yok: herkes bu kazanımda ustalaşmış")
+        try:
+            a = db.create_assignment(cid, body.node_id, items, targets, body.due, reason, now)
+        except InvalidChoice as exc:
+            raise HTTPException(422, f"öğrenci bu sınıfta değil: {exc.args[0]}") from exc
+        return {**_assignment_out(a), "ogrenciler": list(a.learner_ids)}
+
+    @app.get("/classrooms/{cid}/assignments", dependencies=[Depends(require_teacher)])
+    def list_assignments(cid: str) -> list[dict[str, object]]:
+        _class(cid)
+        now = clock()
+        out: list[dict[str, object]] = []
+        assigned = db.list_assignments(cid)
+        if not assigned:
+            return out
+        since = min(a.created_at for a in assigned)
+        acts: dict[str, list[Activity]] = {}
+        for a in assigned:
+            rows = []
+            for lid in a.learner_ids:
+                if lid not in acts:
+                    acts[lid] = db.activity(lid, since, now + timedelta(microseconds=1))
+                rows.append({"ogrenci_id": lid, **panels.assignment_progress(a, acts[lid], now.date())})
+            done = sum(1 for r in rows if r["durum"] == "tamamlandi")
+            out.append({**_assignment_out(a), "ilerleme": rows, "tamamlayan": done, "hedef": len(rows)})
+        return out
+
+    @app.get("/learners/{lid}/assignments")
+    def learner_assignments(lid: str) -> list[dict[str, object]]:
+        l = active_learner(lid)
+        now = clock()
+        assigned = db.learner_assignments(l.id)
+        if not assigned:
+            return []
+        acts = db.activity(l.id, min(a.created_at for a in assigned), now + timedelta(microseconds=1))
+        return [{**_assignment_out(a), **panels.assignment_progress(a, acts, now.date())} for a in assigned]
 
     return app
 

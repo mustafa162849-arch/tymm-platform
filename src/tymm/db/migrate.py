@@ -79,7 +79,7 @@ def grant_app_role(dsn: str, role: str) -> None:
         r = sql.Identifier(role)
         conn.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(r))
         conn.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO {}").format(r))
-        conn.execute(sql.SQL("REVOKE UPDATE ON audit_log, schema_migrations FROM {}").format(r))
+        conn.execute(sql.SQL("REVOKE UPDATE ON audit_log, schema_migrations, mastery_event FROM {}").format(r))
         conn.execute(sql.SQL("REVOKE INSERT ON schema_migrations FROM {}").format(r))
         conn.execute(sql.SQL("GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {}").format(r))
         # Küresel tablolar (program grafı, katalog) uygulamadan salt okunur; yükleme yönetici işidir.

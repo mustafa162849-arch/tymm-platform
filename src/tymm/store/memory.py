@@ -16,7 +16,10 @@ from ..model import Item
 from ..pipeline import ContentRecord
 from ..sos.session import SosSession, Tutor
 from .base import (
+    Activity,
+    Assignment,
     AttemptOutcome,
+    Classroom,
     Conflict,
     ConsentRequired,
     ErrorEntry,
@@ -41,6 +44,14 @@ class InMemoryStore:
         self._diag: dict[str, DiagnosticSession] = {}
         self._sos: dict[str, SosSession] = {}
         self._tutors: dict[str, Tutor] = {}
+        self._guardian_of: dict[str, str] = {}                       # öğrenci -> veli
+        self._activity: dict[str, list[Activity]] = {}
+        self._mastery_log: dict[str, list[tuple[datetime, str, float]]] = {}
+        self._classes: dict[str, Classroom] = {}
+        self._assignments: dict[str, Assignment] = {}
+
+    def _log_mastery(self, lid: str, node: str, p: float, at: datetime) -> None:
+        self._mastery_log.setdefault(lid, []).append((at, node, p))
 
     @property
     def graph(self) -> CurriculumGraph:
@@ -90,12 +101,17 @@ class InMemoryStore:
             l = self._learners.get(lid)
             return copy.deepcopy(l) if l else None
 
-    def approve_guardian(self, lid: str, at: datetime) -> None:
+    def approve_guardian(self, lid: str, at: datetime) -> str:
         with self._lock:
             l = self._learners.get(lid)
             if l is None:
                 raise NotFound(lid)
             l.guardian_approved = True
+            return self._guardian_of.setdefault(lid, str(uuid.uuid4()))
+
+    def guardian_children(self, gid: str) -> list[str]:
+        with self._lock:
+            return sorted(lid for lid, g in self._guardian_of.items() if g == gid)
 
     def record_attempt(self, lid: str, item_id: str, chosen_index: int, duration_ms: int, at: datetime,
                        update: Callable[[Mastery, bool], None]) -> AttemptOutcome:
@@ -116,6 +132,9 @@ class InMemoryStore:
             update(m, correct)
             l.mastery[item.node_id] = m
             l.last_activity = at
+            self._activity.setdefault(lid, []).append(
+                Activity(at, "calisma", item.node_id, item.id, duration_ms, correct))
+            self._log_mastery(lid, item.node_id, m.p, at)
             mis = None if correct else item.options[chosen_index].misconception
             if not correct:
                 l.errors.append(ErrorEntry(item.id, item.node_id, mis))
@@ -166,6 +185,7 @@ class InMemoryStore:
             self._feynman[sid] = work
             if m.p != before:
                 l.mastery[s.node_id] = m
+                self._log_mastery(lid, s.node_id, m.p, work.turns[-1].at)
             return out
 
     def create_diagnostic(self, lid: str, make: Callable[[str, int], DiagnosticSession]) -> DiagnosticSession:
@@ -204,6 +224,8 @@ class InMemoryStore:
             out = fn(work)
             for a in work.answers[n_answers:]:
                 l.last_activity = a.at
+                self._activity.setdefault(lid, []).append(
+                    Activity(a.at, "tani", a.node_id, a.item_id, a.duration_ms, a.correct))
                 if a.misconception:
                     l.errors.append(ErrorEntry(a.item_id, a.node_id, a.misconception))
             if not was_done and work.status == "tamamlandi":
@@ -211,6 +233,8 @@ class InMemoryStore:
                     m = l.mastery.get(node, Mastery())
                     m.p, m.last = p, work.completed_at
                     l.mastery[node] = m
+                    assert work.completed_at is not None
+                    self._log_mastery(lid, node, p, work.completed_at)
             self._diag[did] = work
             return out
 
@@ -251,3 +275,70 @@ class InMemoryStore:
                 self._sos[sid] = s
             self._tutors.update(world.tutors)
             return out
+
+    # ---------------- paneller ----------------
+    def activity(self, lid: str, since: datetime, until: datetime) -> list[Activity]:
+        with self._lock:
+            out = list(self._activity.get(lid, []))
+            out += [Activity(f.started_at, "feynman", f.node_id, None, f.active_ms, None)
+                    for f in self._feynman.values() if f.learner_id == lid]
+            out += [Activity(s.created_at, "sos", s.node_id, None,
+                             int((s.closed_at - s.created_at).total_seconds() * 1000) if s.closed_at else 0, None)
+                    for s in self._sos.values() if s.learner_id == lid]
+            return sorted((a for a in out if since <= a.at < until), key=lambda a: a.at)
+
+    def mastery_at(self, lid: str, at: datetime) -> dict[str, float]:
+        with self._lock:
+            out: dict[str, float] = {}
+            for t, node, p in sorted(self._mastery_log.get(lid, []), key=lambda e: e[0]):
+                if t <= at:
+                    out[node] = p
+            return out
+
+    def create_classroom(self, name: str, teacher_name: str, grade: int, at: datetime) -> Classroom:
+        with self._lock:
+            c = Classroom(str(uuid.uuid4()), name, teacher_name, grade, at)
+            self._classes[c.id] = c
+            return copy.deepcopy(c)
+
+    def get_classroom(self, cid: str) -> Classroom | None:
+        with self._lock:
+            c = self._classes.get(cid)
+            return copy.deepcopy(c) if c else None
+
+    def add_members(self, cid: str, lids: list[str], at: datetime) -> Classroom:
+        with self._lock:
+            c = self._classes.get(cid)
+            if c is None:
+                raise NotFound(cid)
+            missing = [lid for lid in lids if lid not in self._learners]
+            if missing:
+                raise NotFound(missing[0])
+            for lid in lids:
+                if lid not in c.members:
+                    c.members.append(lid)
+            return copy.deepcopy(c)
+
+    def create_assignment(self, cid: str, node_id: str, item_ids: list[str], lids: list[str], due: date,
+                          reason: str, at: datetime) -> Assignment:
+        with self._lock:
+            c = self._classes.get(cid)
+            if c is None or node_id not in self._graph.nodes:
+                raise NotFound(cid if c is None else node_id)
+            outside = [lid for lid in lids if lid not in c.members]
+            if outside:
+                raise InvalidChoice(outside[0])
+            a = Assignment(str(uuid.uuid4()), cid, node_id, tuple(item_ids), tuple(sorted(set(lids))), due, reason,
+                           at)
+            self._assignments[a.id] = a
+            return a
+
+    def list_assignments(self, cid: str) -> list[Assignment]:
+        with self._lock:
+            return sorted((a for a in self._assignments.values() if a.classroom_id == cid),
+                          key=lambda a: a.created_at, reverse=True)
+
+    def learner_assignments(self, lid: str) -> list[Assignment]:
+        with self._lock:
+            return sorted((a for a in self._assignments.values() if lid in a.learner_ids),
+                          key=lambda a: a.created_at, reverse=True)
