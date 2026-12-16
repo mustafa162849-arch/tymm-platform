@@ -31,6 +31,7 @@ TYMM_EDITOR_KEY=<gizli> python -c "import uvicorn; from tymm.api import create_a
 |---|---|
 | `TYMM_DATABASE_URL`, `TYMM_TENANT_ID`, `TYMM_DB_POOL_MAX` | PostgreSQL deposu |
 | `TYMM_EDITOR_KEY` | Editör uçları anahtarı (boşsa editör uçları her zaman 401) |
+| `TYMM_WEB_DIR` | Derlenmiş ön yüz klasörü (`web/dist`); verilirse `/app` altında sunulur |
 | `TYMM_TEACHER_KEY` | Sınıf/öğretmen paneli anahtarı, `X-Teacher-Key` (boşsa her zaman 401) |
 | `TYMM_AUTHOR` | `mock` (varsayılan, çevrimdışı) veya `anthropic` |
 | `ANTHROPIC_API_KEY`, `TYMM_AUTHOR_MODEL` | `anthropic` yazar için; model varsayılanı `claude-opus-5-5` |
@@ -105,6 +106,20 @@ değil), `GET .../misconceptions` (sınıfta en yaygın 3 açık yanılgı + "ya
 sorular; `learner_ids` ile elle seçim), `GET .../assignments` (öğrenci başına ilerleme: başlamadı/devam/tamamlandı/gecikti).
 Öğrenci: `GET /learners/{id}/assignments`; `next-item` bekleyen ödev sorusunu önce verir (`kaynak: odev`).
 
+## Öğrenci ön yüzü (`web/`)
+React 19 + TypeScript (strict) + Vite; mobil öncelikli, açık/koyu tema, klavye ve ekran okuyucu uyumlu.
+```bash
+cd web && npm ci && npm run build          # web/dist
+TYMM_WEB_DIR=web/dist python -c "import uvicorn; from tymm.api import create_app; uvicorn.run(create_app())"
+# http://127.0.0.1:8000/app/        geliştirme: npm run dev (API'ye vekil)
+```
+Ekranlar: kayıt + veli onayı kapısı, Bugün (plan + öğretmen ödevi), soru çözme (geri bildirimde yanılgı adı, 1-6/A-F
+tuşları, çift tıklamaya karşı kilit), tanılama (ara ver/sürdür, sayfa yenilense de kaldığı yerden), Bana öğret
+(hata olursa yazılan metin korunur), SOS (ipucu, adım denetimi, öğretmene bağlan, yoklama), İlerleme (konu haritası).
+Güvenlik: `/app` yanıtlarına CSP (`script-src 'self'`, satır içi betik yok), `X-Frame-Options: DENY`,
+`nosniff`. Doğrulama: `npm run typecheck`, `npm test` (vitest), `npm run e2e` (Playwright, telefon + masaüstü,
+bellek içi sunucu `scripts/e2e_server.py`). CI'da ayrı `web` işi.
+
 ## Henüz OLMAYANLAR
 - Program grafı ÖRNEK tohumdur (`seed.py`); resmî TYMM metni ve uzman doğrulaması gerekir.
 - Öğrenci/veli/editör kimlik doğrulaması yok (editör anahtarı var). Veli onayı şimdilik beyan
@@ -113,4 +128,5 @@ sorular; `learner_ids` ile elle seçim), `GET .../assignments` (öğrenci başı
 - Sınır kuralları (`boundary_rule`) hâlâ koddan okunur; tablo dolduruluyor değil.
 - Veli kimliği `veli_id` ile taşınır (tahmin edilemez UUID, ama gerçek oturum değil); Faz 2'de giriş + doğrulanmış
   veli bağı. Öğretmen tek paylaşılan anahtarla girer, sınıf sahipliği henüz yok.
-- Canlı ders, deneme, ödeme, video, ön yüz, IRT, program diff: sonraki fazlar.
+- Veli ve öğretmen ekranları (API hazır, arayüzü yok); öğrenci ön yüzünde giriş yok (profil tarayıcıda tutulur).
+- Canlı ders, deneme, ödeme, video, IRT, program diff: sonraki fazlar.
