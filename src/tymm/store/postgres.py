@@ -18,6 +18,14 @@ from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from ..feynman.session import (
+    FeynmanSession,
+    Turn,
+    assessment_from_json,
+    assessment_to_json,
+    turns_from_json,
+    turns_to_json,
+)
 from ..graph import CurriculumGraph, Edge, EdgeKind, Node, NodeKind
 from ..learner import srs
 from ..learner.notify import Notification
@@ -306,9 +314,7 @@ class PostgresStore:
             opt = conn.execute("SELECT id, misconception_id FROM item_option WHERE item_version_id = %s "
                                "AND position = %s", (vid, chosen_index)).fetchone()
             assert opt is not None
-            ms = conn.execute("SELECT p_known, stability_days, last_review FROM mastery_state "
-                              "WHERE learner_id = %s AND node_id = %s FOR UPDATE", (sid, node)).fetchone()
-            m = Mastery(float(ms[0]), float(ms[1]), ms[2]) if ms else Mastery()
+            m = self._lock_mastery(conn, sid, node)
             update(m, correct)
             try:
                 with conn.transaction():
@@ -319,19 +325,27 @@ class PostgresStore:
             except psycopg.errors.RaiseException as exc:
                 raise ConsentRequired(exc.diag.message_primary or str(exc)) from exc
             assert aid is not None
-            nxt = srs.next_review(m.last, m.stability) if m.last else None
-            conn.execute(
-                "INSERT INTO mastery_state(tenant_id, learner_id, node_id, p_known, stability_days, last_review, "
-                "next_review) VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (learner_id, node_id) DO UPDATE SET "
-                "p_known = EXCLUDED.p_known, stability_days = EXCLUDED.stability_days, "
-                "last_review = EXCLUDED.last_review, next_review = EXCLUDED.next_review",
-                (self._tenant, sid, node, m.p, m.stability, m.last, nxt))
+            self._upsert_mastery(conn, sid, node, m)
             mis = None if correct else item.options[chosen_index].misconception
             if not correct:
                 conn.execute("INSERT INTO error_notebook_entry(tenant_id, learner_id, attempt_id, reason, "
                              "misconception_id) VALUES (%s,%s,%s,%s,%s)",
                              (self._tenant, sid, aid[0], "yanilgi" if opt[1] else "bilinmiyor", opt[1]))
             return AttemptOutcome(item.node_id, correct, m, mis)
+
+    def _lock_mastery(self, conn: Conn, sid: uuid.UUID, node: uuid.UUID) -> Mastery:
+        ms = conn.execute("SELECT p_known, stability_days, last_review FROM mastery_state "
+                          "WHERE learner_id = %s AND node_id = %s FOR UPDATE", (sid, node)).fetchone()
+        return Mastery(float(ms[0]), float(ms[1]), ms[2]) if ms else Mastery()
+
+    def _upsert_mastery(self, conn: Conn, sid: uuid.UUID, node: uuid.UUID, m: Mastery) -> None:
+        nxt = srs.next_review(m.last, m.stability) if m.last else None
+        conn.execute(
+            "INSERT INTO mastery_state(tenant_id, learner_id, node_id, p_known, stability_days, last_review, "
+            "next_review) VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (learner_id, node_id) DO UPDATE SET "
+            "p_known = EXCLUDED.p_known, stability_days = EXCLUDED.stability_days, "
+            "last_review = EXCLUDED.last_review, next_review = EXCLUDED.next_review",
+            (self._tenant, sid, node, m.p, m.stability, m.last, nxt))
 
     def deliver_notifications(self, lid: str, day: date, at: datetime,
                               compute: Callable[[int], list[Notification]]) -> list[Notification]:
@@ -344,4 +358,73 @@ class PostgresStore:
             for n in out:
                 conn.execute("INSERT INTO notification(tenant_id, account_id, trigger, reason, sent_at) "
                              "VALUES (%s,%s,%s,%s,%s)", (self._tenant, sid, n.trigger, n.reason, at))
+            return out
+
+    # ---------------- Feynman ----------------
+    _FEYN_COLS = ("SELECT f.id, f.learner_id, n.code, f.status, f.turns, f.started_at, f.assessment, f.mastery_bonus, "
+                  "f.active_ms, f.completed_at, f.reasons FROM feynman_session f "
+                  "JOIN curriculum_node n ON n.id = f.node_id ")
+
+    @staticmethod
+    def _feyn(row: tuple[Any, ...]) -> FeynmanSession:
+        return FeynmanSession(str(row[0]), str(row[1]), row[2], row[3], turns_from_json(row[4]), row[5],
+                              assessment_from_json(row[6]), float(row[7]), int(row[8]), row[9], list(row[10]))
+
+    def create_feynman(self, lid: str, node_id: str, opening: str, at: datetime) -> FeynmanSession:
+        node = self._node_uuid.get(node_id)
+        if node is None:
+            raise NotFound(node_id)
+        with self._tx() as conn:
+            sid, status = self._lock_learner(conn, lid)
+            if status != "aktif":
+                raise ConsentRequired(lid)
+            s = FeynmanSession("", str(sid), node_id, "acik", [Turn("yz", opening, at)], at)
+            row = conn.execute("INSERT INTO feynman_session(tenant_id, learner_id, node_id, turns, started_at) "
+                               "VALUES (%s,%s,%s,%s,%s) RETURNING id",
+                               (self._tenant, sid, node, Jsonb(turns_to_json(s.turns)), at)).fetchone()
+            assert row is not None
+            s.id = str(row[0])
+            return s
+
+    def get_feynman(self, lid: str, sid: str) -> FeynmanSession | None:
+        lu, su = _uuid(lid), _uuid(sid)
+        if lu is None or su is None:
+            return None
+        with self._tx() as conn:
+            row = conn.execute(self._FEYN_COLS + "WHERE f.id = %s AND f.learner_id = %s", (su, lu)).fetchone()
+            return self._feyn(row) if row else None
+
+    def list_feynman(self, lid: str) -> list[FeynmanSession]:
+        lu = _uuid(lid)
+        if lu is None:
+            return []
+        with self._tx() as conn:
+            return [self._feyn(r) for r in conn.execute(
+                self._FEYN_COLS + "WHERE f.learner_id = %s ORDER BY f.started_at DESC, f.id", (lu,))]
+
+    def mutate_feynman(self, lid: str, sid: str, fn: Callable[[FeynmanSession, Mastery], T]) -> T:
+        su = _uuid(sid)
+        with self._tx() as conn:
+            learner, status = self._lock_learner(conn, lid)
+            row = None if su is None else conn.execute(
+                self._FEYN_COLS + "WHERE f.id = %s AND f.learner_id = %s FOR UPDATE OF f", (su, learner)).fetchone()
+            if row is None:
+                raise NotFound(sid)
+            if status != "aktif":
+                raise ConsentRequired(lid)
+            s = self._feyn(row)
+            node = self._node_uuid[s.node_id]
+            m = self._lock_mastery(conn, learner, node)
+            before = m.p
+            out = fn(s, m)
+            a = s.assessment
+            conn.execute(
+                "UPDATE feynman_session SET status = %s, turns = %s, assessment = %s, score = %s, passed = %s, "
+                "mastery_bonus = %s, active_ms = %s, completed_at = %s, reasons = %s WHERE id = %s",
+                (s.status, Jsonb(turns_to_json(s.turns)), Jsonb(assessment_to_json(a)) if a else None,
+                 a.total if a else None, a.passed if a and s.status == "tamamlandi" else None, s.mastery_bonus,
+                 s.active_ms, s.completed_at, Jsonb(s.reasons), su))
+            if m.p != before:
+                self._upsert_mastery(conn, learner, node, m)
+                self._audit(conn, "feynman_bonus", "feynman_session", su, {"p": before}, {"p": m.p})
             return out

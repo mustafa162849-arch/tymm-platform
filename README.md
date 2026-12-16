@@ -19,7 +19,7 @@ CI (GitHub Actions) her push/PR'da ruff, mypy ve `postgres:16` servisiyle tüm t
 # 1) Uygulama rolü (süper kullanıcı/BYPASSRLS OLMAMALI; aksi hâlde API başlamaz)
 psql -c "CREATE ROLE tymm_app LOGIN PASSWORD '...'"
 # 2) Göçler + en az yetki, 3) program grafı + kiracı
-python -m tymm.db migrate --dsn "$ADMIN_DSN" --app-role tymm_app
+python -m tymm.db migrate --dsn "$ADMIN_DSN" --app-role tymm_app   # her göçten sonra --app-role ile yetkiler yenilenir
 python -m tymm.db seed    --dsn "$ADMIN_DSN" --tenant-name pilot      # kiracı UUID'sini yazdırır
 # 4) API
 TYMM_DATABASE_URL="host=... user=tymm_app password=... dbname=..." TYMM_TENANT_ID=<uuid> \
@@ -46,6 +46,19 @@ TYMM_EDITOR_KEY=<gizli> python -c "import uvicorn; from tymm.api import create_a
 `POST /editor/items/ai {"node_id", "seed", "context"}`: yazar taslak üretir, taslak doğrulama ve inceleme
 kapılarından geçer; reddedilirse bulgularla en çok 3 tur yeniden yazdırılır. Yayın yine editör + alan uzmanı
 imzası ister. Sağlayıcı arızası 502, kapıları geçemeyen taslak 422 döner.
+
+## Feynman "bana öğret" modu
+`POST /learners/{id}/feynman {"node_id"}` oturumu açar (YZ, iki yaş küçük meraklı arkadaş rolünde);
+`POST .../feynman/{sid}/turns {"text","duration_ms"}` anlatımı ekler. Değerlendirici (`feynman.RuleEvaluator`):
+- Rubrikteki ana fikirler (eksik), önkoşul bağları, yanılgı izleri (olumsuzlama ayrılır: "paydaları toplamayız").
+- Metindeki sayısal örnekler kesin aritmetikle doğrulanır; yanlış sonuç yanılgı kataloğundaki bir kuralın
+  ürettiği değerse yanılgı olarak adlandırılır (örn. 1/2+1/3=2/5 -> M_FRAC_ADD_PARTS), değilse hesap hatası.
+- Dört eksen: kavram doğruluğu, örnek kullanımı, önkoşul bağlantısı, sade dil. En çok 2 meraklı soru, 3 tur.
+- Geçen anlatım öğretim kartı olur (`GET .../teaching-cards`); ustalık >= 0,6 ise ustalığa "öğretti" ağırlığı
+  eklenir (tek işlemde, eşzamanlı turlarda bir kez). Günlük plan, ustalığı kurulmuş ve öğretilmemiş düğüm için
+  Feynman görevi önerir.
+- Rubrikler yalnız tohum düğümler için var ve ÖRNEK içeriktir; model tabanlı değerlendirici aynı
+  `FeynmanEvaluator` arayüzüyle, Türkçe eval setiyle doğrulandıktan sonra eklenecek. Ses girişi yok.
 
 ## Henüz OLMAYANLAR
 - Program grafı ÖRNEK tohumdur (`seed.py`); resmî TYMM metni ve uzman doğrulaması gerekir.
