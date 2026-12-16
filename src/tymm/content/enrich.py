@@ -461,8 +461,8 @@ _e("lgs_age",
               f"yaşları toplamı {(n(p,'k')+1)*n(p,'x')} ise kızın yaşı kaçtır?"),
    "Kedi sayısı gereksiz; kat ilişkisi ve toplam denklemi kurar",
    "parca_modeli",
-   lambda p, t: [(f"Kızın yaşı 1 parça, annenin {n(p,'k')} parça: toplam {n(p,'k')+1} eş parça, "
-                  f"{(n(p,'k')+1)*n(p,'x')} yaş", f"{(n(p,'k')+1)*n(p,'x')}/({n(p,'k')}+1)",
+   lambda p, t: [((f"Kızın yaşı 1 parça, annenin {n(p,'k')} parça: toplam {n(p,'k')+1} eş parça, "
+                   f"{(n(p,'k')+1)*n(p,'x')} yaş"), f"{(n(p,'k')+1)*n(p,'x')}/({n(p,'k')}+1)",
                   f"{(n(p,'k')+1)*n(p,'x')}/{n(p,'k')+1}", "temsil"),
                  ("Bir parça = toplam ÷ parça sayısı; kızın yaşı bir parçadır",
                   f"{(n(p,'k')+1)*n(p,'x')}/{n(p,'k')+1}", fmt(t), "islem")])
