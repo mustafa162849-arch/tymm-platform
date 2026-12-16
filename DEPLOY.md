@@ -84,7 +84,7 @@ Başlangıçta (`python -m tymm.deploy`) otomatik yüklenir; her açılışta ek
 - **Sorular:** 352 soru (kavram başına 8). Her soru SymPy ile yeniden hesaplanır, Z3 ile tek doğru şık denetlenir, her çeldirici bir yanılgı kuralından kodla türetilir, çözüm adımları adım adım doğrulanır. Katalog: `src/tymm/content/data/katalog.json`; yeniden üretim: `python -m tymm.content build` (testler dosyanın güncel olduğunu denetler).
 - **Ders anlatımları:** her kavram için adım adım video senaryosu; arayüzde "Ders" sekmesinde oynatıcı (geri/ileri, sesli anlatım). Aynı JSON `python -m tymm.video build` ile mp4'e de çevrilebilir.
 - **İmza uyarısı:** yayın kapısı insan imzası ister. Bu içerik **sistem tohum hesabı** (`sistem-tohum@tymm.local`) ile imzalanıp yayına alınır; bu gerçek bir uzman onayı değildir ve denetim kaydında açıkça işaretlidir. Alan uzmanı incelemesi gelene kadar yalnızca çalışma amaçlıdır.
-- Kapatmak için `TYMM_SEED_CONTENT=0`.
+- Kapatmak için `TYMM_SEED_CONTENT=0`. Not: yükleme soru kimliğine göre idempotenttir; var olan bir sorunun metni sonradan değişirse canlıya yansımaz (yeni kimlik gerekir).
 ## Performans (ölçüm: 2026-12-16)
 
 - Yerel: ~5 ms/istek (TestClient, bellek deposu). Render **free** planda 100 eşzamanlı `/plans` isteği ~20 sn'de bitti (≈5 istek/sn, 0,1 CPU + 15 dk boşta uyuma, soğuk açılış ~50 sn). Hata yok, 429/5xx yok.

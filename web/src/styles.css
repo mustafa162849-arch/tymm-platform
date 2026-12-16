@@ -117,6 +117,8 @@ main.wide { max-width: 1100px; }
 .progress span { display: block; height: 100%; background: var(--primary); transition: width .3s; }
 .actions { display: inline-flex; gap: 8px; flex-wrap: wrap; }
 @media (prefers-reduced-motion: reduce) { .progress span { transition: none; } }
+.voice { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: .9rem; }
+.voice input { width: 20px; height: 20px; margin: 0; }
 .meta { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 8px; }
 .badge.level-temel { background: #e6f4ea; color: #1e6b34; }
 .badge.level-orta { background: #fff4d6; color: #7a5400; }
