@@ -75,3 +75,12 @@ Fiyatlar: `TYMM_PLANS='[{"code":"aylik","name":"TYMM Plus (aylık)","tl":"149.00
 - İstemci IP'si yalnızca uvicorn'un çözdüğü bağlantı adresidir (`--proxy-headers`); `X-Forwarded-For` başlığı uygulamada ayrıca okunmaz.
 - HTTPS adreste `Strict-Transport-Security` gönderilir; JSON gövdeleri 256 KB ile sınırlıdır (413).
 - KVKK: `GET /auth/me/export` hesap + öğrenme verisini JSON verir; `DELETE /auth/me` (gövde: `{"password": …}`) hesabı anonimleştirir (e-posta, ad, parola, doğum yılı silinir; oturumlar düşer; sipariş kayıtları yasal saklama için anonim kalır).
+
+## Performans (ölçüm: 2026-12-16)
+
+- Yerel: ~5 ms/istek (TestClient, bellek deposu). Render **free** planda 100 eşzamanlı `/plans` isteği ~20 sn'de bitti (≈5 istek/sn, 0,1 CPU + 15 dk boşta uyuma, soğuk açılış ~50 sn). Hata yok, 429/5xx yok.
+- Gerçek kullanıcı yükü için **Starter** plan (0,5 CPU, uyumaz) ve Starter DB şart; free DB 30 gün sonra silinir.
+
+## Program grafı
+
+Canlı graf 6 düğümlük örnek tohumdur. Resmî TYMM metni (`mufredat.meb.gov.tr`, `tymm.meb.gov.tr`) bu ortamdan okunamadı (ağ erişimi reddedildi). Resmî PDF'ten çıkarılan JSON `curriculum/ORNEK.json` biçiminde hazırlanıp `TYMM_CURRICULUM_FILE` ile yüklenir; kaynak: https://mufredat.meb.gov.tr/Dosyalar/202582516434252-ortaokul%20matematik.pdf
