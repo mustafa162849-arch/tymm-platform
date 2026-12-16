@@ -1,9 +1,12 @@
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
 from tymm.api import create_app
+from tymm.seed import seed_graph
+from tymm.store import InMemoryStore
 
 KEY = {"X-Editor-Key": "k3y"}
 
@@ -16,10 +19,24 @@ class Clock:
         return self.now
 
 
+@pytest.fixture(params=["memory", pytest.param("pg", marks=pytest.mark.pg)])
+def store(request):
+    if request.param == "memory":
+        yield InMemoryStore(seed_graph())
+        return
+    admin_dsn, app_dsn = request.getfixturevalue("pg_db")
+    from tymm.db.bootstrap import create_tenant
+    from tymm.store.postgres import PostgresStore
+
+    s = PostgresStore(app_dsn, create_tenant(admin_dsn, f"t-{uuid.uuid4().hex[:6]}"), max_size=4)
+    yield s
+    s.close()
+
+
 @pytest.fixture()
-def env():
+def env(store):
     clk = Clock()
-    return TestClient(create_app(clock=clk, editor_key="k3y")), clk
+    return TestClient(create_app(clock=clk, editor_key="k3y", store=store)), clk
 
 
 def publish(c, template="frac_add_diff", seed=1, **kw):
@@ -48,8 +65,8 @@ def test_editor_endpoints_require_key(env):
                   headers={"X-Editor-Key": "yanlis"}).status_code == 401
 
 
-def test_empty_server_key_never_authenticates():
-    c = TestClient(create_app(editor_key=""))
+def test_empty_server_key_never_authenticates(store):
+    c = TestClient(create_app(editor_key="", store=store))
     assert c.post("/editor/items", json={"template": "frac_add_diff", "seed": 1}, headers={"X-Editor-Key": ""}).status_code == 401
 
 
@@ -146,3 +163,38 @@ def test_plan_minutes_bounds(env):
     lid = adult(c)
     assert c.get(f"/learners/{lid}/plan/today", params={"minutes": -5}).status_code == 422
     assert c.get(f"/learners/{lid}/plan/today", params={"minutes": 0}).json()["gorevler"] == []
+
+
+def test_regeneration_does_not_reset_published_item(env):
+    c, _ = env
+    iid = publish(c)
+    r = c.post("/editor/items", json={"template": "frac_add_diff", "seed": 1}, headers=KEY)
+    assert r.status_code == 201 and r.json()["item_id"] == iid and r.json()["state"] == "yayinda"
+
+
+def test_notification_limit_resets_next_day(env):
+    c, clk = env
+    iid = publish(c)
+    lid = adult(c)
+    for idx in range(4):
+        c.post(f"/learners/{lid}/attempts", json={"item_id": iid, "chosen_index": idx, "duration_ms": 1000})
+    clk.now += timedelta(days=4)
+    assert c.get(f"/learners/{lid}/notifications").json()
+    clk.now += timedelta(days=1)
+    assert c.get(f"/learners/{lid}/notifications").json()       # yeni gün, limit sıfırlandı
+
+
+def test_sign_rejects_unknown_decision_and_state(env):
+    c, _ = env
+    iid = c.post("/editor/items", json={"template": "eq_two_step", "seed": 1}, headers=KEY).json()["item_id"]
+    bad = c.post(f"/editor/items/{iid}/sign", json={"reviewer_id": "u", "stage": "editor", "decision": "belki"},
+                 headers=KEY)
+    assert bad.status_code == 422
+    assert c.post(f"/editor/items/{iid}/advance", json={"to": "uydurma"}, headers=KEY).status_code == 422
+    assert c.post("/editor/items/yok/sign", json={"reviewer_id": "u", "stage": "editor", "decision": "onay"},
+                  headers=KEY).status_code == 404
+
+
+def test_healthz(env):
+    c, _ = env
+    assert c.get("/healthz").json() == {"status": "ok"}

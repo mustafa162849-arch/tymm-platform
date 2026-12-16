@@ -1,61 +1,41 @@
-"""İlk dilim API'si: editör hattı (üret, imzala, yayınla) ve öğrenci döngüsü (ustalık, tekrar, plan, bildirim).
+"""HTTP API: editör hattı (üret, imzala, yayınla) ve öğrenci döngüsü (ustalık, tekrar, plan, bildirim).
 
-Not: Depolama bellek içidir (şema db/migrations ile PostgreSQL'de ayrıca doğrulandı; bağlama Faz 2).
-Editör uçları `X-Editor-Key` ile korunur. Öğrenci kimlik doğrulaması bu dilimde yoktur (Faz 2).
+Depolama `Store` arayüzüyle soyutlanır: TYMM_DATABASE_URL + TYMM_TENANT_ID verilirse PostgreSQL, yoksa
+bellek içi depo kullanılır. Editör uçları `X-Editor-Key` ile korunur. Öğrenci kimlik doğrulaması Faz 2.
 """
 from __future__ import annotations
 
 import hmac
+import logging
 import os
-import uuid
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from .graph import CurriculumGraph, remediation_plan
+from .author import AuthorError, ItemAuthor, author_from_env, build_request, generate_with_author
+from .graph import remediation_plan
 from .learner import bkt, notify, planner, srs
-from .pipeline import ContentRecord, GenerationFailed, Signature, TransitionError, generate
+from .pipeline import STATES, ContentRecord, GenerationFailed, Signature, TransitionError, generate
 from .seed import seed_graph, seed_rules
+from .store import ConsentRequired, InMemoryStore, InvalidChoice, Learner, Mastery, NotFound, Store
 
 MASTERY_THRESHOLD = 0.8
+log = logging.getLogger("tymm.api")
 
 
-@dataclass
-class Mastery:
-    p: float = bkt.BKTParams().prior
-    stability: float = 1.0
-    last: datetime | None = None
+def store_from_env() -> Store:
+    dsn = os.environ.get("TYMM_DATABASE_URL")
+    if not dsn:
+        log.warning("TYMM_DATABASE_URL yok: bellek içi depo kullanılıyor, veri kalıcı değil")
+        return InMemoryStore(seed_graph())
+    from .store.postgres import PostgresStore  # psycopg yalnız gerektiğinde yüklenir
 
-
-@dataclass
-class ErrorEntry:
-    item_id: str
-    node_id: str
-    misconception: str | None
-    closed: bool = False
-
-
-@dataclass
-class Learner:
-    id: str
-    name: str
-    grade: int
-    birth_year: int
-    guardian_approved: bool
-    mastery: dict[str, Mastery] = field(default_factory=dict)
-    errors: list[ErrorEntry] = field(default_factory=list)
-    last_activity: datetime | None = None
-    sent_today: int = 0
-
-    def age(self, now: datetime) -> int:
-        return now.year - self.birth_year
-
-    @property
-    def active(self) -> bool:
-        return self.guardian_approved or False
+    return PostgresStore(dsn, os.environ.get("TYMM_TENANT_ID", ""),
+                         max_size=int(os.environ.get("TYMM_DB_POOL_MAX", "10")))
 
 
 class LearnerIn(BaseModel):
@@ -68,6 +48,12 @@ class GenerateIn(BaseModel):
     template: str
     seed: int
     context: str = "none"
+
+
+class AuthorIn(BaseModel):
+    node_id: str = Field(min_length=1, max_length=64)
+    seed: int = 0
+    context: Literal["none", "functional", "costume"] = "none"
 
 
 class SignIn(BaseModel):
@@ -89,12 +75,20 @@ class AttemptIn(BaseModel):
 def create_app(
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     editor_key: str | None = None,
+    store: Store | None = None,
+    author: ItemAuthor | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="TYMM platform", version="0.1.0")
-    graph: CurriculumGraph = seed_graph()
+    db: Store = store if store is not None else store_from_env()
+    writer: ItemAuthor = author if author is not None else author_from_env()
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        db.close()
+
+    app = FastAPI(title="TYMM platform", version="0.2.0", lifespan=lifespan)
+    graph = db.graph
     rules = seed_rules()
-    contents: dict[str, ContentRecord] = {}
-    learners: dict[str, Learner] = {}
     key = editor_key if editor_key is not None else os.environ.get("TYMM_EDITOR_KEY", "")
 
     def require_editor(x_editor_key: str = Header(default="")) -> None:
@@ -102,7 +96,7 @@ def create_app(
             raise HTTPException(401, "editör anahtarı geçersiz")
 
     def get_learner(lid: str) -> Learner:
-        l = learners.get(lid)
+        l = db.get_learner(lid)
         if l is None:
             raise HTTPException(404, "öğrenci yok")
         return l
@@ -112,6 +106,15 @@ def create_app(
         if not l.active:
             raise HTTPException(403, "veli onayı bekleniyor: veri işlenemez")
         return l
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        try:
+            db.ping()
+        except Exception as exc:
+            log.exception("depo erişilemiyor")
+            raise HTTPException(503, "depo erişilemiyor") from exc
+        return {"status": "ok"}
 
     # ---------------- editör hattı ----------------
     @app.post("/editor/items", status_code=201, dependencies=[Depends(require_editor)])
@@ -129,31 +132,61 @@ def create_app(
             }) from exc
         except KeyError as exc:
             raise HTTPException(422, "bilinmeyen şablon") from exc
-        contents[rec.item.id] = rec
+        rec, _created = db.put_content(rec)
         return {"item_id": rec.item.id, "state": rec.state, "decision": rec.report.decision,
                 "confidence": rec.report.confidence}
 
+    @app.post("/editor/items/ai", status_code=201, dependencies=[Depends(require_editor)])
+    def editor_author(body: AuthorIn) -> dict[str, str | float]:
+        """Model yazar, kapılar denetler. Yayın yine iki insan imzası ister."""
+        try:
+            req = build_request(graph, rules.get(body.node_id), body.node_id, context=body.context, seed=body.seed)
+        except KeyError as exc:
+            raise HTTPException(422, "bilinmeyen düğüm") from exc
+        try:
+            rec = generate_with_author(writer, req, graph, rules.get(body.node_id))
+        except GenerationFailed as exc:
+            last = exc.attempts[-1] if exc.attempts else None
+            raise HTTPException(422, {
+                "hata": "kapıları geçen soru yazılamadı",
+                "bulgular": [f"{a.axis}: {f}" for a in (last.axes if last else []) for f in a.findings],
+            }) from exc
+        except AuthorError as exc:
+            log.warning("yazar hatası: %s", exc)
+            raise HTTPException(502, "soru yazar servisi yanıt vermedi") from exc
+        rec, _created = db.put_content(rec)
+        return {"item_id": rec.item.id, "state": rec.state, "decision": rec.report.decision,
+                "confidence": rec.report.confidence, "generator": rec.item.generator}
+
     @app.post("/editor/items/{item_id}/sign", dependencies=[Depends(require_editor)])
     def editor_sign(item_id: str, body: SignIn) -> dict[str, str]:
-        rec = contents.get(item_id)
-        if rec is None:
-            raise HTTPException(404, "soru yok")
+        if body.decision not in ("onay", "red"):
+            raise HTTPException(422, "geçersiz karar")
+
+        def apply(rec: ContentRecord) -> str:
+            rec.sign(Signature(body.reviewer_id, body.stage, body.decision, at=clock()))
+            return rec.state
         try:
-            rec.sign(Signature(body.reviewer_id, body.stage, body.decision))
+            return {"state": db.mutate_content(item_id, apply)}
+        except NotFound as exc:
+            raise HTTPException(404, "soru yok") from exc
         except TransitionError as exc:
             raise HTTPException(422, str(exc)) from exc
-        return {"state": rec.state}
 
     @app.post("/editor/items/{item_id}/advance", dependencies=[Depends(require_editor)])
     def editor_advance(item_id: str, body: AdvanceIn) -> dict[str, str]:
-        rec = contents.get(item_id)
-        if rec is None:
-            raise HTTPException(404, "soru yok")
-        try:
+        if body.to not in STATES:
+            raise HTTPException(422, "bilinmeyen durum")
+
+        def apply(rec: ContentRecord) -> str:
             rec.advance(body.to, actor="editor")
-        except (TransitionError, KeyError) as exc:
+            return rec.state
+        try:
+            return {"state": db.mutate_content(item_id, apply)}
+        except NotFound as exc:
+            raise HTTPException(404, "soru yok") from exc
+        except TransitionError as exc:
             raise HTTPException(409, str(exc)) from exc
-        return {"state": rec.state}
 
     # ---------------- öğrenci döngüsü ----------------
     @app.post("/learners", status_code=201)
@@ -162,14 +195,16 @@ def create_app(
         age = now.year - body.birth_year
         if age < 4:
             raise HTTPException(422, "geçersiz doğum yılı")
-        lid = str(uuid.uuid4())
         approved = age >= 18
-        learners[lid] = Learner(lid, body.name, body.grade, body.birth_year, approved)
+        lid = db.create_learner(body.name, body.grade, body.birth_year, approved, now).id
         return {"id": lid, "status": "aktif" if approved else "beklemede", "veli_onayi_gerekli": not approved}
 
     @app.post("/learners/{lid}/guardian-approval")
     def guardian_approval(lid: str) -> dict[str, str]:
-        get_learner(lid).guardian_approved = True
+        try:
+            db.approve_guardian(lid, clock())
+        except NotFound as exc:
+            raise HTTPException(404, "öğrenci yok") from exc
         return {"status": "aktif"}
 
     @app.get("/learners/{lid}/next-item")
@@ -177,38 +212,37 @@ def create_app(
         l = active_learner(lid)
         ready = [n for n in graph.topological_order(set(graph.nodes))
                  if l.mastery.get(n, Mastery()).p < MASTERY_THRESHOLD]
-        published = [r for r in contents.values() if r.state == "yayinda"]
+        published = db.published_items()
         for node in ready:
-            for rec in published:
-                if rec.item.node_id == node:
-                    return {"item_id": rec.item.id, "stem": rec.item.stem,
-                            "options": [o.text for o in rec.item.options]}
+            for item in published:
+                if item.node_id == node:
+                    return {"item_id": item.id, "stem": item.stem, "options": [o.text for o in item.options]}
         raise HTTPException(404, "yayınlanmış uygun soru yok")
 
     @app.post("/learners/{lid}/attempts")
     def attempt(lid: str, body: AttemptIn) -> dict[str, object]:
-        l = active_learner(lid)
-        rec = contents.get(body.item_id)
-        if rec is None or rec.state != "yayinda":
-            raise HTTPException(404, "yayınlanmış soru yok")
-        item = rec.item
-        if body.chosen_index >= len(item.options):
-            raise HTTPException(422, "şık yok")
+        active_learner(lid)
         now = clock()
-        correct = body.chosen_index == item.answer_index
-        m = l.mastery.setdefault(item.node_id, Mastery())
-        m.p = bkt.update(m.p, correct)
-        m.stability = srs.update_stability(m.stability, correct)
-        m.last = now
-        l.last_activity = now
-        out: dict[str, object] = {"correct": correct, "p_known": round(m.p, 4),
-                                  "next_review": srs.next_review(now, m.stability).isoformat()}
-        if not correct:
-            chosen = item.options[body.chosen_index]
-            l.errors.append(ErrorEntry(item.id, item.node_id, chosen.misconception))
-            out["misconception"] = chosen.misconception
+
+        def update(m: Mastery, correct: bool) -> None:
+            m.p = bkt.update(m.p, correct)
+            m.stability = srs.update_stability(m.stability, correct)
+            m.last = now
+        try:
+            res = db.record_attempt(lid, body.item_id, body.chosen_index, body.duration_ms, now, update)
+        except NotFound as exc:
+            raise HTTPException(404, "yayınlanmış soru yok") from exc
+        except InvalidChoice as exc:
+            raise HTTPException(422, "şık yok") from exc
+        except ConsentRequired as exc:
+            raise HTTPException(403, "veli onayı bekleniyor: veri işlenemez") from exc
+        out: dict[str, object] = {"correct": res.correct, "p_known": round(res.mastery.p, 4),
+                                  "next_review": srs.next_review(now, res.mastery.stability).isoformat()}
+        if not res.correct:
+            out["misconception"] = res.misconception
+            learner = get_learner(lid)
             out["remediation"] = remediation_plan(
-                graph, {n: v.p for n, v in l.mastery.items()}, item.node_id, threshold=MASTERY_THRESHOLD)
+                graph, {n: v.p for n, v in learner.mastery.items()}, res.node_id, threshold=MASTERY_THRESHOLD)
         return out
 
     @app.get("/learners/{lid}/mastery")
@@ -253,10 +287,12 @@ def create_app(
         at = now or clock()
         due, errs, _ = _tasks(l, at)
         missed = (at.date() - l.last_activity.date()).days if l.last_activity else 0
-        sig = notify.Signals(now=at, age=l.age(at), due_reviews=len(due), open_errors=len(errs),
-                             streak_broken=missed >= 2, days_missed=missed, sent_today=l.sent_today)
-        out = notify.evaluate(sig)
-        l.sent_today += len(out)
+
+        def compute(sent_today: int) -> list[notify.Notification]:
+            return notify.evaluate(notify.Signals(
+                now=at, age=l.age(at), due_reviews=len(due), open_errors=len(errs),
+                streak_broken=missed >= 2, days_missed=missed, sent_today=sent_today))
+        out = db.deliver_notifications(lid, at.date(), at, compute)
         return [{"tetikleyici": n.trigger, "oncelik": n.priority, "mesaj": n.message, "neden": n.reason} for n in out]
 
     return app

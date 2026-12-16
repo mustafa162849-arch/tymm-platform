@@ -1,24 +1,56 @@
-# TYMM platform: Faz 1 dilimi
+# TYMM platform
 
-Çalışan çekirdek: program grafı, matematik doğrulama kapısı, yanılgı tabanlı soru üretimi, inceleme motoru,
-insan imzalı yayın durum makinesi, öğrenci döngüsü (BKT, aralıklı tekrar, günlük plan, bildirim) ve
-PostgreSQL şeması (RLS, 18 yaş altı veli onayı, imzasız yayın engeli).
+Çekirdek: program grafı, matematik doğrulama kapısı (SymPy + Z3), yanılgı tabanlı soru üretimi, inceleme motoru,
+insan imzalı yayın durum makinesi, öğrenci döngüsü (BKT, aralıklı tekrar, günlük plan, bildirim),
+PostgreSQL deposu (RLS ile kiracı izolasyonu, 18 yaş altı veli onayı, imzasız yayın engeli) ve
+sağlayıcıdan bağımsız soru yazar (YZ) katmanı.
 
-## Çalıştırma
+## Geliştirme
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' uvicorn
-.venv/bin/ruff check . && .venv/bin/mypy src && .venv/bin/pytest -q
-# PostgreSQL testleri için:
-TYMM_PG_ADMIN_DSN="host=/tmp port=5433 user=postgres dbname=postgres" .venv/bin/pytest -q tests/test_pg.py
-# API:
-TYMM_EDITOR_KEY=<gizli> .venv/bin/python -c "import uvicorn; from tymm.api import create_app; uvicorn.run(create_app())"
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+make check                       # ruff + mypy --strict + pytest
+# PostgreSQL testleri (yoksa atlanır):
+TYMM_PG_ADMIN_DSN="host=localhost user=postgres password=... dbname=postgres" .venv/bin/pytest -q
 ```
+CI (GitHub Actions) her push/PR'da ruff, mypy ve `postgres:16` servisiyle tüm testleri çalıştırır.
 
-## Bu dilimde OLMAYANLAR (yanıltmamak için)
-- Soru yazan LLM ajanı yok: üretim deterministik şablonlardır (`items.py`). Ajan arayüzü ve bağımsız çözücü
-  (`context_test.IndependentSolver`) hazırdır, bağlanmadı.
-- Program grafı yalnız ÖRNEK tohumdur (`seed.py`). Resmî TYMM metni ve uzman doğrulaması gerekir.
-- API depolaması bellek içidir; `db/migrations/001_core.sql` PostgreSQL'de ayrıca doğrulandı, bağlama Faz 2.
-- Öğrenci kimlik doğrulaması yok (yalnız editör anahtarı). Feynman modu, SOS, canlı ders, deneme, ödeme, video
-  boru hattı, veli/öğretmen panelleri, ön yüz: sonraki fazlar.
-- IRT kalibrasyonu ve program diff motoru yok.
+## PostgreSQL ile çalıştırma
+```bash
+# 1) Uygulama rolü (süper kullanıcı/BYPASSRLS OLMAMALI; aksi hâlde API başlamaz)
+psql -c "CREATE ROLE tymm_app LOGIN PASSWORD '...'"
+# 2) Göçler + en az yetki, 3) program grafı + kiracı
+python -m tymm.db migrate --dsn "$ADMIN_DSN" --app-role tymm_app
+python -m tymm.db seed    --dsn "$ADMIN_DSN" --tenant-name pilot      # kiracı UUID'sini yazdırır
+# 4) API
+TYMM_DATABASE_URL="host=... user=tymm_app password=... dbname=..." TYMM_TENANT_ID=<uuid> \
+TYMM_EDITOR_KEY=<gizli> python -c "import uvicorn; from tymm.api import create_app; uvicorn.run(create_app())"
+```
+`TYMM_DATABASE_URL` yoksa bellek içi depo kullanılır (uyarı loglanır, veri kalıcı değildir).
+
+| Değişken | Anlam |
+|---|---|
+| `TYMM_DATABASE_URL`, `TYMM_TENANT_ID`, `TYMM_DB_POOL_MAX` | PostgreSQL deposu |
+| `TYMM_EDITOR_KEY` | Editör uçları anahtarı (boşsa editör uçları her zaman 401) |
+| `TYMM_AUTHOR` | `mock` (varsayılan, çevrimdışı) veya `anthropic` |
+| `ANTHROPIC_API_KEY`, `TYMM_AUTHOR_MODEL` | `anthropic` yazar için; model varsayılanı `claude-opus-5-5` |
+
+## Veri garantileri
+- Göçler sıralı, sağlama toplamlı (uygulanmış dosya değişirse durur), danışma kilidiyle tek uygulayıcı.
+- Her istek tek işlem; `app.tenant_id` işlem yereldir, RLS kiracıları ayırır.
+- İmza/geçiş/cevap/bildirim satır kilidiyle yazılır: eşzamanlı isteklerde kayıp güncelleme yok (testli).
+- Yayın kapısı ve veli onayı hem uygulamada hem veritabanı tetikleyicisinde denetlenir.
+- Aynı soru yeniden üretilirse mevcut kayıt döner; yayındaki sorunun durumu sıfırlanamaz.
+- Günlük bildirim limiti gün bazında sayılır (veritabanından), süreç yeniden başlasa da korunur.
+
+## YZ soru yazar
+`POST /editor/items/ai {"node_id", "seed", "context"}`: yazar taslak üretir, taslak doğrulama ve inceleme
+kapılarından geçer; reddedilirse bulgularla en çok 3 tur yeniden yazdırılır. Yayın yine editör + alan uzmanı
+imzası ister. Sağlayıcı arızası 502, kapıları geçemeyen taslak 422 döner.
+
+## Henüz OLMAYANLAR
+- Program grafı ÖRNEK tohumdur (`seed.py`); resmî TYMM metni ve uzman doğrulaması gerekir.
+- Öğrenci/veli/editör kimlik doğrulaması yok (editör anahtarı var). Veli onayı şimdilik beyan
+  (`approval_method='api_beyan'`); imzacı kimliği serbest metin tutamaktır. Faz 2: gerçek kimlik.
+- Kiracı süreç başına sabittir (`TYMM_TENANT_ID`); istek başına kiracı kimlik doğrulamayla gelecek.
+- Sınır kuralları (`boundary_rule`) hâlâ koddan okunur; tablo dolduruluyor değil.
+- Feynman, SOS, canlı ders, deneme, ödeme, video, paneller, ön yüz, IRT, program diff: sonraki fazlar.
