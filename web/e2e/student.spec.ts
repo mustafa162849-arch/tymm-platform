@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, test, type Browser, type Page } from "@playwright/test";
 
@@ -190,6 +191,35 @@ test("18 yaş altı: veli kodla bağlar, öğrenci açılır, veli haftalık rap
   await expect(vp.getByLabel("Mina haftalık rapor")).toContainText("Bu hafta 1 gün");
   await expect(vp.getByLabel("Mina haftalık rapor").getByRole("heading", { name: "Bu hafta ne yapabilirsiniz?" })).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test("veli TYMM Plus satın alır: ödeme penceresi, PayTR bildirimi, abonelik aktif olur", async ({ page, browser }) => {
+  await page.route("https://www.paytr.com/**", (r) => r.fulfill({ contentType: "text/html", body: "<p>PayTR test sayfası</p>" }));
+  const sp = await newPage(browser);
+  await signup(sp, "Öğrenci", "Deniz", { birthYear: 2014 });
+  const code = await sp.getByLabel("Veli bağlantı kodu").inputValue();
+  const gmail = await signup(page, "Veli", "Gül");
+  await expect(page.getByRole("heading", { name: "Çocuğumun haftası" })).toBeVisible();     // kayıt bitti, e-posta yazıldı
+  await page.goto(mailLink(gmail, "eposta-dogrula"));
+  await page.getByRole("link", { name: "Uygulamaya dön" }).click();
+  await page.getByLabel("Çocuğunuzun ekranındaki kod").fill(code);
+  await page.getByRole("button", { name: "Bağla ve onay ver" }).click();
+  await expect(page.getByRole("heading", { name: "TYMM Plus" })).toBeVisible();
+  await expect(page.getByText("Test modu")).toBeVisible();
+
+  await page.getByLabel("Telefon").fill("0555 111 22 33");
+  await page.getByLabel("Fatura adresi").fill("Atatürk Cad. No:1 Kadıköy İstanbul");
+  await page.getByRole("button", { name: "Ödemeye geç" }).click();
+  await expect(page.locator("iframe[title='Güvenli ödeme']")).toHaveAttribute("src", "https://www.paytr.com/odeme/guvenli/e2etoken");
+
+  // PayTR sunucudan sunucuya bildirim yollar: yanlış hash reddedilir, doğrusu aboneliği açar.
+  const oid = readFileSync(process.env.E2E_PAY_FILE ?? "/tmp/tymm-e2e-last-oid", "utf-8");
+  const mac = (salt: string) => createHmac("sha256", "e2e-key").update(`${oid}${salt}success14900`).digest("base64");
+  const send = (hash: string) => page.request.post("/paytr/callback", { form: { merchant_oid: oid, status: "success", total_amount: "14900", hash } });
+  expect((await send(mac("yanlis"))).status()).toBe(400);
+  const ok = await send(mac("e2e-salt"));
+  expect(await ok.text()).toBe("OK");
+  await expect(page.getByText("TYMM Plus aktif")).toBeVisible({ timeout: 10_000 });
 });
 
 test("öğretmen: sınıf, kodla katılım, ısı haritası, ödev ve öğrenci tarafı", async ({ page, browser }) => {

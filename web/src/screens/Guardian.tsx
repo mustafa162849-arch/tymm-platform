@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { api, type Account, type Weekly } from "../api";
 import { AccountMenu, ErrorBox, Loading, VerifyBanner, percent, useAsync } from "../ui";
 
@@ -49,6 +49,84 @@ function Report({ gid, lid }: { gid: string; lid: string }) {
   );
 }
 
+function Premium({ gid, lid }: { gid: string; lid: string }) {
+  const plans = useAsync(() => api.plans(), []);
+  const ent = useAsync(() => api.childEntitlement(gid, lid), [gid, lid]);
+  const [plan, setPlan] = useState("");
+  const [phone, setPhone] = useState("");
+  const [address, setAddress] = useState("");
+  const [frame, setFrame] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const { reload } = ent;
+
+  // Ödeme penceresi açıkken onay (PayTR bildirimi sunucuya düşer) gelene kadar yokla.
+  useEffect(() => {
+    if (!frame) return;
+    const t = setInterval(reload, 3000);
+    return () => clearInterval(t);
+  }, [frame, reload]);
+  useEffect(() => { if (ent.data?.aktif) setFrame(null); }, [ent.data?.aktif]);
+
+  if (plans.loading || ent.loading && !ent.data) return null;
+  if (!plans.data?.odeme_hazir) return null;
+  if (ent.data?.aktif) {
+    return (
+      <section className="card accent" aria-label="Abonelik">
+        <strong>TYMM Plus aktif ✓</strong>
+        <p className="muted">Bitiş: {new Date(ent.data.bitis ?? "").toLocaleDateString("tr-TR")}</p>
+      </section>
+    );
+  }
+  const chosen = plan || plans.data.planlar[0]?.kod || "";
+
+  async function pay(e: FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api.checkout(gid, lid, chosen, phone, address);
+      setFrame(r.odeme_adresi);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section aria-label="Abonelik">
+      {frame ? (
+        <div className="card">
+          <p className="muted" role="status">Ödemeyi aşağıda tamamla; onay gelince bu ekran kendiliğinden güncellenir.</p>
+          <iframe title="Güvenli ödeme" src={frame} className="payframe" />
+          <button type="button" className="link" onClick={() => setFrame(null)}>Vazgeç</button>
+        </div>
+      ) : (
+        <form className="card form" onSubmit={pay}>
+          <h2>TYMM Plus</h2>
+          <p className="muted">
+            Ücretsiz planda günde {plans.data.ucretsiz_gunluk_soru ?? "sınırlı"} soru; Plus ile sınırsız çalışma.
+            {plans.data.test_modu && " (Test modu: gerçek ödeme alınmaz.)"}
+          </p>
+          <label>
+            Plan
+            <select value={chosen} onChange={(e) => setPlan(e.target.value)}>
+              {plans.data.planlar.map((p) => <option key={p.kod} value={p.kod}>{p.ad} — {p.tutar_tl} TL</option>)}
+            </select>
+          </label>
+          <label>Telefon<input type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} required autoComplete="tel" placeholder="05xx xxx xx xx" /></label>
+          <label>Fatura adresi<textarea value={address} onChange={(e) => setAddress(e.target.value)} rows={2} minLength={10} maxLength={200} required autoComplete="street-address" /></label>
+          <ErrorBox error={error} />
+          <button className="primary" type="submit" disabled={busy}>Ödemeye geç</button>
+          <p className="fine">Kart bilgilerin bize ulaşmaz; ödeme PayTR güvenli sayfasında alınır.</p>
+        </form>
+      )}
+    </section>
+  );
+}
+
 export function Guardian({ account, onLogout }: { account: Account; onLogout: () => void }) {
   const kids = useAsync(() => api.children(account.id), [account.id]);
   const [pick, setPick] = useState<string | null>(null);
@@ -93,6 +171,7 @@ export function Guardian({ account, onLogout }: { account: Account; onLogout: ()
             ))}
           </div>
         )}
+        {selected && <Premium key={`p${selected}`} gid={account.id} lid={selected} />}
         {selected && <Report key={selected} gid={account.id} lid={selected} />}
         <form className="card form" onSubmit={link}>
           <h2>Çocuğumu bağla</h2>

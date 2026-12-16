@@ -155,7 +155,8 @@ def test_login_lockout_then_expires(env):
 def test_every_route_denies_anonymous_by_default(env):
     c, _, app = env
     public = {"/healthz", "/auth/login", "/auth/register", "/curriculum/nodes", "/auth/verify-email",
-              "/auth/password-reset/request", "/auth/password-reset/confirm"}
+              "/auth/password-reset/request", "/auth/password-reset/confirm", "/plans", "/paytr/callback",
+              "/odeme/tamam", "/odeme/basarisiz"}
     own_key = ("/editor", "/tutors", "/sos/")
     checked = 0
     for r in app.routes:
