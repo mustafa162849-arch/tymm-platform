@@ -23,6 +23,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from . import curriculum_io
 from .db.bootstrap import create_tenant, load_curriculum
 from .db.migrate import grant_app_role, migrate
 from .seed import seed_graph
@@ -85,6 +86,10 @@ def bootstrap(admin_dsn: str, state_dir: Path, env: dict[str, str] | None = None
     ensure_app_role(admin_dsn, st["app_password"], role)
     grant_app_role(admin_dsn, role)
     load_curriculum(admin_dsn, seed_graph(), source_document="ÖRNEK-SEED", effective_date=date(2026, 1, 1))
+    cur_file = src.get("TYMM_CURRICULUM_FILE")
+    if cur_file:  # resmî program: yürürlük tarihi örnek tohumdan (2026-01-01) sonra olan sürüm kazanır
+        doc = curriculum_io.load(cur_file)
+        load_curriculum(admin_dsn, doc.graph, source_document=doc.source_document, effective_date=doc.effective_date)
     with psycopg.connect(admin_dsn) as conn:
         known = st.get("tenant_id") and conn.execute("SELECT 1 FROM tenant WHERE id = %s", (st["tenant_id"],)).fetchone()
     if not known:
