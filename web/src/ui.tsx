@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError } from "./api";
+import { ApiError, api, type Account } from "./api";
 
 export function ErrorBox({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   if (!error) return null;
@@ -34,4 +34,37 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]) {
 
 export function percent(p: number | null | undefined): string {
   return p == null ? "–" : `%${Math.round(p * 100)}`;
+}
+
+/** Başlıktaki hesap alanı: çıkış ve "tüm cihazlardan çık" (sunucuda tüm oturumları iptal eder). */
+export function AccountMenu({ name, onLogout }: { name: string; onLogout: () => void }) {
+  return (
+    <span className="account">
+      <span className="muted">{name}</span>{" "}
+      <button className="link" type="button" onClick={onLogout}>Çıkış</button>
+      <button className="link" type="button" title="Bu hesaptaki tüm oturumları kapatır"
+        onClick={() => { api.logoutAll().catch(() => undefined).finally(onLogout); }}>Tüm cihazlardan çık</button>
+    </span>
+  );
+}
+
+/** E-posta doğrulanmadıysa uyarı; gönderim tekrar istenebilir. `required` ise işlem engelli olduğu belirtilir. */
+export function VerifyBanner({ account, required = false }: { account: Account; required?: boolean }) {
+  const [state, setState] = useState<"idle" | "sent" | "error">("idle");
+  const [msg, setMsg] = useState("");
+  if (account.eposta_dogrulandi !== false) return null;
+  return (
+    <div className="card soft" role="status">
+      <strong>E-postanı doğrula.</strong>{" "}
+      {required ? "Çocuğunu bağlamak için gerekli. " : ""}
+      Kayıtta gönderdiğimiz bağlantıya tıkla.
+      <div className="row">
+        <button type="button" disabled={state === "sent"} onClick={() => {
+          api.verifySend().then((r) => { setState("sent"); setMsg(r.mesaj ?? "Gönderildi."); },
+            (e: unknown) => { setState("error"); setMsg(e instanceof ApiError ? e.message : "Gönderilemedi."); });
+        }}>{state === "sent" ? "Gönderildi ✓" : "Bağlantıyı tekrar gönder"}</button>
+        {msg && <span className={state === "error" ? "muted" : "ok-text"}>{msg}</span>}
+      </div>
+    </div>
+  );
 }

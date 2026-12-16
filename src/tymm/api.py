@@ -25,6 +25,7 @@ from .author import AuthorError, ItemAuthor, author_from_env, build_request, gen
 from .feynman import RUBRICS, FeynmanEvaluator, FeynmanSession, RuleEvaluator, SessionClosed, opening, respond
 from .graph import GraphError, remediation_plan
 from .learner import bkt, notify, planner, srs
+from .mail import Mail, MailSender, sender_from_env
 from .misconception import REGISTRY as MISCONCEPTIONS
 from .model import Item
 from .pipeline import STATES, ContentRecord, GenerationFailed, Signature, TransitionError, generate
@@ -161,6 +162,19 @@ class LoginIn(BaseModel):
     password: str = Field(max_length=authn.MAX_PASSWORD)
 
 
+class TokenIn(BaseModel):
+    token: str = Field(min_length=10, max_length=800)
+
+
+class ResetRequestIn(BaseModel):
+    email: str = Field(max_length=254)
+
+
+class ResetConfirmIn(BaseModel):
+    token: str = Field(min_length=10, max_length=800)
+    password: str = Field(max_length=authn.MAX_PASSWORD)
+
+
 class CodeIn(BaseModel):
     code: str = Field(min_length=10, max_length=600)
 
@@ -190,6 +204,8 @@ def create_app(
     auth: bool | None = None,
     auth_secret: bytes | None = None,
     teacher_invite: str | None = None,
+    mailer: MailSender | None = None,
+    public_url: str | None = None,
     store: Store | None = None,
     author: ItemAuthor | None = None,
     feynman_evaluator: FeynmanEvaluator | None = None,
@@ -213,9 +229,13 @@ def create_app(
         log.warning("TYMM_AUTH_SECRET yok: oturumlar bu süreçle sınırlı (yeniden başlatınca herkes çıkış yapar)")
     signer = authn.Signer(secret, lambda: clock().timestamp())
     limiter = authn.LoginLimiter(lambda: clock().timestamp())
+    mail: MailSender = mailer if mailer is not None else sender_from_env()
+    base_url = (public_url if public_url is not None else os.environ.get("TYMM_PUBLIC_URL", "http://localhost:8000")
+                ).rstrip("/")
     invite = teacher_invite if teacher_invite is not None else os.environ.get("TYMM_TEACHER_INVITE", "")
     own_key_prefixes = ("/editor", "/tutors", "/sos/")          # kendi anahtarlarıyla korunur
-    public = ("/healthz", "/auth/login", "/auth/register", "/curriculum/nodes", "/app", "/docs", "/openapi.json")
+    public = ("/healthz", "/auth/login", "/auth/register", "/auth/verify-email", "/auth/password-reset/request",
+              "/auth/password-reset/confirm", "/curriculum/nodes", "/app", "/docs", "/openapi.json")
 
     def authz(request: Request) -> None:
         """Varsayılan ret: yeni eklenen bir uç, burada açıkça kapsanmadıkça kimliksiz erişilemez."""
@@ -231,10 +251,14 @@ def create_app(
             c = signer.verify(h[7:].strip(), "session")
         except authn.TokenError as exc:
             raise HTTPException(401, "oturum geçersiz veya süresi dolmuş") from exc
+        acct = db.account(c.sub)       # iptal edilen/silinen hesap ve eski epoch'taki jetonlar burada düşer
+        if acct is None or acct.epoch != c.ver:
+            raise HTTPException(401, "oturum geçersiz veya süresi dolmuş")
+        c = authn.Claims(c.sub, acct.role, c.purpose, c.exp, c.ver)     # rol jetondan değil kayıttan
         request.state.session = c
         parts = path.strip("/").split("/")
         head, who = parts[0], (parts[1] if len(parts) > 1 else "")
-        if path == "/auth/me":
+        if head == "auth":
             return
         if head == "learners" and c.role == "ogrenci" and who == c.sub:
             return
@@ -291,14 +315,23 @@ def create_app(
         return c
 
     def _account_out(cr: Credential) -> dict[str, object]:
+        base: dict[str, object] = {"id": cr.account_id, "rol": cr.role, "ad": cr.name, "eposta_dogrulandi": cr.verified}
         if cr.role == "ogrenci":
             l = db.get_learner(cr.account_id)
             if l is not None:
-                return {"id": l.id, "rol": "ogrenci", "ad": l.name, "sinif": l.grade, "aktif": l.active}
-        return {"id": cr.account_id, "rol": cr.role, "ad": cr.name}
+                base.update(ad=l.name, sinif=l.grade, aktif=l.active)
+        return base
+
+    def _send_verification(cr: Credential) -> None:
+        if cr.email is None or cr.verified:
+            return
+        tok = signer.issue(cr.account_id, cr.email, "verify-email", authn.VERIFY_TTL)
+        mail.send(Mail(cr.email, "TYMM: e-postanı doğrula",
+                       f"Merhaba {cr.name},\n\nE-postanı doğrulamak için bağlantıya tıkla (2 gün geçerli):\n"
+                       f"{base_url}/app/#/eposta-dogrula?t={tok}\n\nBu isteği sen yapmadıysan görmezden gel."))
 
     def _login_out(cr: Credential) -> dict[str, object]:
-        return {"token": signer.issue(cr.account_id, cr.role, "session", authn.SESSION_TTL),
+        return {"token": signer.issue(cr.account_id, cr.role, "session", authn.SESSION_TTL, cr.epoch),
                 "hesap": _account_out(cr)}
 
     @app.post("/auth/register", status_code=201)
@@ -329,6 +362,7 @@ def create_app(
                 cr = db.create_staff(body.role, name, email, pw, now)
         except Conflict as exc:
             raise HTTPException(409, "bu e-posta zaten kayıtlı") from exc
+        _send_verification(db.account(cr.account_id) or cr)
         return _login_out(cr)
 
     @app.post("/auth/login")
@@ -353,6 +387,75 @@ def create_app(
         if cr is None:
             raise HTTPException(401, "hesap yok")
         return _account_out(cr)
+
+    @app.post("/auth/verify-email/send")
+    def verify_send(request: Request) -> dict[str, object]:
+        c = _session(request)
+        cr = db.account(c.sub)
+        if cr is None:
+            raise HTTPException(401, "hesap yok")
+        if cr.verified:
+            return {"dogrulandi": True}
+        if limiter.blocked(f"verify|{c.sub}"):
+            raise HTTPException(429, "Çok sık istedin. Biraz sonra tekrar dene.")
+        limiter.fail(f"verify|{c.sub}")                   # istek sayacı: pencerede en fazla MAX_FAILS gönderim
+        _send_verification(cr)
+        return {"dogrulandi": False, "mesaj": "Doğrulama bağlantısı e-postana gönderildi."}
+
+    @app.post("/auth/verify-email")
+    def verify_confirm(body: TokenIn) -> dict[str, object]:
+        try:
+            c = signer.verify(body.token, "verify-email")
+        except authn.TokenError as exc:
+            raise HTTPException(422, "bağlantı geçersiz veya süresi dolmuş") from exc
+        cr = db.account(c.sub)
+        if cr is None or (cr.email or "") != c.role:      # e-posta sonradan değiştiyse bağlantı geçersiz
+            raise HTTPException(422, "bağlantı geçersiz veya süresi dolmuş")
+        db.mark_verified(c.sub, clock())
+        return {"dogrulandi": True}
+
+    @app.post("/auth/password-reset/request", status_code=202)
+    def reset_request(body: ResetRequestIn, request: Request) -> dict[str, str]:
+        """Hesap var/yok bilgisini sızdırmaz: her durumda aynı yanıt."""
+        if not auth_on:
+            raise HTTPException(404, "kimlik doğrulama kapalı")
+        email = body.email.strip().lower()
+        out = {"mesaj": "Bu e-posta kayıtlıysa sıfırlama bağlantısı gönderildi."}
+        key = f"reset|{email}"
+        if limiter.blocked(key):
+            return out
+        limiter.fail(key)
+        cr = db.credentials(email)
+        if cr is not None:
+            tok = signer.issue(cr.account_id, "reset", "pw-reset", authn.RESET_TTL, cr.epoch)
+            mail.send(Mail(email, "TYMM: parola sıfırlama",
+                           f"Merhaba {cr.name},\n\nParolanı sıfırlamak için bağlantıya tıkla (1 saat geçerli, tek kullanımlık):\n"
+                           f"{base_url}/app/#/sifre-sifirla?t={tok}\n\nBu isteği sen yapmadıysan görmezden gel; "
+                           "parolan değişmez."))
+        return out
+
+    @app.post("/auth/password-reset/confirm")
+    def reset_confirm(body: ResetConfirmIn) -> dict[str, bool]:
+        if not auth_on:
+            raise HTTPException(404, "kimlik doğrulama kapalı")
+        try:
+            c = signer.verify(body.token, "pw-reset")
+        except authn.TokenError as exc:
+            raise HTTPException(422, "bağlantı geçersiz veya süresi dolmuş") from exc
+        problem = authn.password_problem(body.password)
+        if problem:
+            raise HTTPException(422, problem)
+        cr = db.account(c.sub)
+        if cr is None or cr.epoch != c.ver:                 # kullanılmış veya iptal edilmiş bağlantı
+            raise HTTPException(422, "bağlantı geçersiz veya süresi dolmuş")
+        db.set_password(c.sub, authn.hash_password(body.password))      # epoch artar: tüm oturumlar düşer
+        db.mark_verified(c.sub, clock())                                # bağlantıya e-postadan ulaştı
+        return {"tamam": True}
+
+    @app.post("/auth/logout-all")
+    def logout_all(request: Request) -> dict[str, bool]:
+        db.revoke_sessions(_session(request).sub)
+        return {"tamam": True}
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
@@ -471,6 +574,9 @@ def create_app(
 
     @app.post("/guardians/{gid}/link")
     def guardian_link(gid: str, body: CodeIn) -> dict[str, object]:
+        g = db.account(gid)
+        if g is not None and not g.verified:        # onay veren velinin e-postası doğrulanmış olmalı
+            raise HTTPException(403, "Önce e-postanı doğrula: gelen kutundaki bağlantıya tıkla.")
         try:
             c = signer.verify(body.code.strip(), "guardian-link")
         except authn.TokenError as exc:

@@ -99,6 +99,9 @@ class Credential:
     role: str                  # ogrenci | veli | ogretmen
     name: str
     password_hash: str
+    epoch: int = 0                  # artınca bu hesabın tüm oturum/sıfırlama jetonları geçersiz olur
+    verified: bool = False          # e-posta doğrulandı mı
+    email: str | None = None
 
 
 @dataclass
@@ -168,6 +171,18 @@ class Store(Protocol):
     def credentials(self, email: str) -> Credential | None: ...
 
     def account(self, aid: str) -> Credential | None: ...
+
+    def set_password(self, aid: str, password_hash: str) -> Credential:
+        """Parolayı değiştirir ve epoch'u artırır (tüm eski oturumlar düşer). NotFound atar."""
+        ...
+
+    def revoke_sessions(self, aid: str) -> None:
+        """epoch'u artırır. NotFound atar."""
+        ...
+
+    def mark_verified(self, aid: str, at: datetime) -> None:
+        """Eşgüçlü. NotFound atar."""
+        ...
 
     def get_learner(self, lid: str) -> Learner | None: ...
 

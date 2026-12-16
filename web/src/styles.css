@@ -105,3 +105,5 @@ main.wide { max-width: 1100px; }
 .h-kuruluyor { background: var(--no-bg); color: var(--no); }
 .h-baslamadi { color: var(--muted); }
 [role="tablist"] { margin: 8px 0; }
+.account { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+#icerik > .card.soft { max-width: 720px; margin: 8px auto; }

@@ -281,16 +281,19 @@ class PostgresStore:
                 raise Conflict("e-posta kullanımda") from exc
             assert r is not None
             self._audit(conn, "hesap_olustu", "account", r[0], None, {"role": role})
-            return Credential(str(r[0]), role, name, password_hash)
+            return Credential(str(r[0]), role, name, password_hash, 0, False, email.lower())
+
+    _CRED_COLS = "SELECT id, role, display_name, password_hash, auth_epoch, email_verified_at, email FROM account "
 
     @staticmethod
     def _cred(r: tuple[Any, ...] | None) -> Credential | None:
-        return None if r is None or r[3] is None else Credential(str(r[0]), r[1], r[2], r[3])
+        return None if r is None or r[3] is None else Credential(str(r[0]), r[1], r[2], r[3], int(r[4]),
+                                                                 r[5] is not None, r[6])
 
     def credentials(self, email: str) -> Credential | None:
         with self._tx() as conn:
             return self._cred(conn.execute(
-                "SELECT id, role, display_name, password_hash FROM account WHERE lower(email) = %s "
+                self._CRED_COLS + "WHERE lower(email) = %s "
                 "AND status <> 'silindi' AND role IN ('ogrenci','veli','ogretmen')", (email.lower(),)).fetchone())
 
     def account(self, aid: str) -> Credential | None:
@@ -299,8 +302,40 @@ class PostgresStore:
             return None
         with self._tx() as conn:
             return self._cred(conn.execute(
-                "SELECT id, role, display_name, password_hash FROM account WHERE id = %s AND status <> 'silindi' "
+                self._CRED_COLS + "WHERE id = %s AND status <> 'silindi' "
                 "AND role IN ('ogrenci','veli','ogretmen')", (au,)).fetchone())
+
+    def set_password(self, aid: str, password_hash: str) -> Credential:
+        au = _uuid(aid)
+        with self._tx() as conn:
+            r = None if au is None else conn.execute(
+                "UPDATE account SET password_hash = %s, auth_epoch = auth_epoch + 1 WHERE id = %s "
+                "AND status <> 'silindi' RETURNING id", (password_hash, au)).fetchone()
+            if r is None:
+                raise NotFound(aid)
+            self._audit(conn, "parola_degisti", "account", au, None, None)
+            c = self._cred(conn.execute(self._CRED_COLS + "WHERE id = %s", (au,)).fetchone())
+            assert c is not None
+            return c
+
+    def revoke_sessions(self, aid: str) -> None:
+        au = _uuid(aid)
+        with self._tx() as conn:
+            r = None if au is None else conn.execute(
+                "UPDATE account SET auth_epoch = auth_epoch + 1 WHERE id = %s AND status <> 'silindi' RETURNING id",
+                (au,)).fetchone()
+            if r is None:
+                raise NotFound(aid)
+            self._audit(conn, "oturumlar_iptal", "account", au, None, None)
+
+    def mark_verified(self, aid: str, at: datetime) -> None:
+        au = _uuid(aid)
+        with self._tx() as conn:
+            r = None if au is None else conn.execute(
+                "UPDATE account SET email_verified_at = COALESCE(email_verified_at, %s) WHERE id = %s "
+                "AND status <> 'silindi' RETURNING id", (at, au)).fetchone()
+            if r is None:
+                raise NotFound(aid)
 
     def _lock_learner(self, conn: Conn, lid: str) -> tuple[uuid.UUID, str]:
         u = _uuid(lid)

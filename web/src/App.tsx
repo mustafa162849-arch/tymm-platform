@@ -12,7 +12,8 @@ import { Sos } from "./screens/Sos";
 import { Teacher } from "./screens/Teacher";
 import { Today } from "./screens/Today";
 import { clearSession, loadSession, saveSession, type Stored } from "./session";
-import { ErrorBox, Loading } from "./ui";
+import { VerifyEmail, ResetConfirm } from "./screens/Account";
+import { AccountMenu, ErrorBox, Loading, VerifyBanner } from "./ui";
 
 const NAV: { route: Route; label: string; icon: string }[] = [
   { route: { name: "bugun" }, label: "Bugün", icon: "🏠" },
@@ -71,6 +72,8 @@ export function App() {
     });
   }, [sid, setAccount, logout]);
 
+  if (route.name === "eposta-dogrula") return <VerifyEmail token={route.token} />;     // oturumsuz da açılır
+  if (route.name === "sifre-sifirla") return <ResetConfirm token={route.token} />;
   if (!session) return <Auth onDone={onLogin} />;
   const account = session.account;
   if (error) return <main><ErrorBox error={error} onRetry={load} /></main>;
@@ -93,9 +96,9 @@ export function App() {
       <a className="sr-only skip" href="#icerik">İçeriğe atla</a>
       <header className="top">
         <a href={href({ name: "bugun" })} className="brand">TYMM</a>
-        <span><span className="muted">Merhaba, {account.ad}</span> <button className="link" type="button" onClick={logout}>Çıkış</button></span>
+        <AccountMenu name={`Merhaba, ${account.ad}`} onLogout={logout} />
       </header>
-      <div id="icerik">{screen}</div>
+      <div id="icerik"><VerifyBanner account={account} />{screen}</div>
       <nav className="tabs" aria-label="Ana menü">
         {NAV.map((n) => (
           <a key={n.route.name} href={href(n.route)} aria-current={route.name === n.route.name ? "page" : undefined}>
