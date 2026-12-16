@@ -72,3 +72,24 @@ jobs:
         run: npm run e2e
         env:
           E2E_PYTHON: python
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: imajı derle ve Compose ile ayağa kaldır
+        run: |
+          printf 'POSTGRES_PASSWORD=ci-parola-12345\nPORT=8099\nTYMM_PUBLIC_URL=http://127.0.0.1:8099\n' > .env
+          docker compose up -d --build
+      - name: sağlık ve ön yüz
+        run: |
+          for i in $(seq 1 60); do curl -fs http://127.0.0.1:8099/healthz && break; sleep 2; done
+          curl -fs http://127.0.0.1:8099/healthz
+          curl -fs http://127.0.0.1:8099/app/ | grep -q "TYMM"
+          curl -fs http://127.0.0.1:8099/curriculum/nodes | grep -q frac_add_diff
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8099/learners/x/mastery)" = 401
+      - name: loglar (başarısızlıkta)
+        if: failure()
+        run: docker compose logs
+      - run: docker compose down -v

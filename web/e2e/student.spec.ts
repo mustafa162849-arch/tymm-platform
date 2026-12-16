@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect, test, type Browser, type Page } from "@playwright/test";
 
 const PW = "Guvenli-parola-42";
@@ -28,6 +29,17 @@ async function signup(page: Page, role: "Öğrenci" | "Veli" | "Öğretmen", nam
   if (role === "Öğretmen") await page.getByLabel("Davet kodu").fill(opts.invite ?? "e2e-davet");
   await page.getByRole("button", { name: "Kayıt ol" }).click();
   return email;
+}
+
+const MAIL_DIR = process.env.E2E_MAIL_DIR ?? "/tmp/tymm-e2e-mail";
+
+/** E-posta dosyasındaki son bağlantıyı (doğrulama veya sıfırlama) döndürür. */
+function mailLink(email: string, kind: "eposta-dogrula" | "sifre-sifirla"): string {
+  const text = readFileSync(`${MAIL_DIR}/${email.toLowerCase().replace(/[^a-z0-9@.]/g, "_")}.txt`, "utf-8");
+  const all = [...text.matchAll(new RegExp(`(http://[^\\s]*#/${kind}\\?t=[\\w.\\-]+)`, "g"))];
+  const last = all[all.length - 1];
+  if (!last?.[1]) throw new Error(`${email} için ${kind} bağlantısı yok`);
+  return last[1];
 }
 
 async function newPage(browser: Browser) {
@@ -135,10 +147,10 @@ test("Feynman: anlatım gönderilir, yazılan metin hata olursa kaybolmaz", asyn
   await page.route("**/turns", (r) => r.fulfill({ status: 503, body: "" }), { times: 1 });
   const box = page.getByLabel("Anlatımın");
   await box.fill("Paydaları eşitlerim, sonra payları toplarım.");
-  await page.getByRole("button", { name: "Gönder" }).click();
+  await page.getByRole("button", { name: "Gönder", exact: true }).click();
   await expect(page.getByRole("alert")).toBeVisible();
   await expect(box).toHaveValue("Paydaları eşitlerim, sonra payları toplarım.");
-  await page.getByRole("button", { name: "Gönder" }).click();
+  await page.getByRole("button", { name: "Gönder", exact: true }).click();
   await expect(page.locator(".chat li")).toHaveCount(3);
 });
 
@@ -150,8 +162,17 @@ test("18 yaş altı: veli kodla bağlar, öğrenci açılır, veli haftalık rap
   expect(code.length).toBeGreaterThan(30);
 
   const vp = await newPage(browser);
-  await signup(vp, "Veli", "Zehra");
+  const gmail = await signup(vp, "Veli", "Zehra");
   await expect(vp.getByRole("heading", { name: "Çocuğumun haftası" })).toBeVisible();
+  await expect(vp.getByText("E-postanı doğrula.")).toBeVisible();
+  await vp.getByLabel("Çocuğunuzun ekranındaki kod").fill(code);
+  await vp.getByRole("button", { name: "Bağla ve onay ver" }).click();
+  await expect(vp.getByRole("alert")).toContainText("Önce e-postanı doğrula");       // doğrulanmadan bağlanamaz
+  await vp.goto(mailLink(gmail, "eposta-dogrula"));
+  await expect(vp.getByText("E-postan doğrulandı")).toBeVisible();
+  await vp.getByRole("link", { name: "Uygulamaya dön" }).click();
+  await expect(vp.getByRole("heading", { name: "Çocuğumun haftası" })).toBeVisible();
+  await expect(vp.getByText("E-postanı doğrula.")).toHaveCount(0);
   await vp.getByLabel("Çocuğunuzun ekranındaki kod").fill("x".repeat(40));
   await vp.getByRole("button", { name: "Bağla ve onay ver" }).click();
   await expect(vp.getByRole("alert")).toContainText("kod geçersiz");
@@ -222,4 +243,37 @@ test("oturum yokken korumalı ekranlar giriş ister; geçersiz jeton giriş ekra
   await page.reload();
   await expect(page.getByRole("heading", { name: "Giriş yap" })).toBeVisible();
   expect(await page.evaluate(() => localStorage.getItem("tymm.session.v2"))).toBeNull();
+});
+
+test("parola sıfırlama: bağlantıyla yeni parola, eski parola ve eski oturum geçersiz", async ({ page, browser }) => {
+  const email = await signup(page, "Öğrenci", "Sena");
+  await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
+
+  const other = await newPage(browser);                       // ikinci cihaz: açık oturum
+  await other.goto("/app/");
+  await other.getByLabel("E-posta").fill(email);
+  await other.getByLabel("Parola").fill(PW);
+  await other.getByRole("button", { name: "Giriş yap", exact: true }).last().click();
+  await expect(other.getByRole("heading", { name: "Bugün" })).toBeVisible();
+
+  const fresh = await newPage(browser);
+  await fresh.goto("/app/");
+  await fresh.getByRole("button", { name: "Parolamı unuttum" }).click();
+  await fresh.getByLabel("E-posta").fill(email);
+  await fresh.getByRole("button", { name: "Sıfırlama bağlantısı gönder" }).click();
+  await expect(fresh.getByRole("status")).toContainText("kayıtlıysa");
+  await fresh.goto(mailLink(email, "sifre-sifirla"));
+  await fresh.getByLabel("Yeni parola").fill("Yepyeni-parola-55");
+  await fresh.getByRole("button", { name: "Parolayı değiştir" }).click();
+  await expect(fresh.getByText("Parolan değişti")).toBeVisible();
+
+  await other.reload();                                        // eski oturum düştü: giriş ekranı
+  await expect(other.getByRole("heading", { name: "Giriş yap" })).toBeVisible();
+  await other.getByLabel("E-posta").fill(email);
+  await other.getByLabel("Parola").fill(PW);
+  await other.getByRole("button", { name: "Giriş yap", exact: true }).last().click();
+  await expect(other.getByRole("alert")).toContainText("E-posta veya parola hatalı");
+  await other.getByLabel("Parola").fill("Yepyeni-parola-55");
+  await other.getByRole("button", { name: "Giriş yap", exact: true }).last().click();
+  await expect(other.getByRole("heading", { name: "Bugün" })).toBeVisible();
 });

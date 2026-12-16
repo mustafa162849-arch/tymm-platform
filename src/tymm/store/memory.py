@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import threading
 import uuid
 from collections.abc import Callable
@@ -97,7 +98,7 @@ class InMemoryStore:
         key = email.lower()
         if key in self._by_email:
             raise Conflict("e-posta kullanımda")
-        c = Credential(aid, role, name, pw)
+        c = Credential(aid, role, name, pw, 0, False, key)
         self._creds[aid] = c
         self._by_email[key] = aid
         return c
@@ -123,6 +124,29 @@ class InMemoryStore:
     def account(self, aid: str) -> Credential | None:
         with self._lock:
             return self._creds.get(aid)
+
+    def set_password(self, aid: str, password_hash: str) -> Credential:
+        with self._lock:
+            c = self._creds.get(aid)
+            if c is None:
+                raise NotFound(aid)
+            c = dataclasses.replace(c, password_hash=password_hash, epoch=c.epoch + 1)
+            self._creds[aid] = c
+            return c
+
+    def revoke_sessions(self, aid: str) -> None:
+        with self._lock:
+            c = self._creds.get(aid)
+            if c is None:
+                raise NotFound(aid)
+            self._creds[aid] = dataclasses.replace(c, epoch=c.epoch + 1)
+
+    def mark_verified(self, aid: str, at: datetime) -> None:
+        with self._lock:
+            c = self._creds.get(aid)
+            if c is None:
+                raise NotFound(aid)
+            self._creds[aid] = dataclasses.replace(c, verified=True)
 
     def get_learner(self, lid: str) -> Learner | None:
         with self._lock:

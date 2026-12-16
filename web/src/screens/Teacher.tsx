@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api, type Account, type Classroom, type NodeInfo } from "../api";
-import { ErrorBox, Loading, percent, useAsync } from "../ui";
+import { AccountMenu, ErrorBox, Loading, VerifyBanner, percent, useAsync } from "../ui";
 
 const SYMBOL: Record<string, { s: string; label: string }> = {
   ustalik: { s: "✓", label: "Ustalaştı" },
@@ -166,10 +166,11 @@ export function Teacher({ account, nodes, onLogout }: { account: Account; nodes:
     <div className="shell">
       <header className="top">
         <span className="brand">TYMM Öğretmen</span>
-        <span><span className="muted">{account.ad}</span> <button className="link" type="button" onClick={onLogout}>Çıkış</button></span>
+        <AccountMenu name={account.ad} onLogout={onLogout} />
       </header>
       <main className="wide">
         <h1>Sınıflarım</h1>
+        <VerifyBanner account={account} />
         {classes.loading && <Loading />}
         <ErrorBox error={classes.error} onRetry={classes.reload} />
         {classes.data && classes.data.length > 0 && (

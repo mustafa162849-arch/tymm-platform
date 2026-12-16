@@ -24,6 +24,8 @@ _N, _R, _P, _DKLEN = 2**14, 8, 1, 32
 MIN_PASSWORD, MAX_PASSWORD = 10, 128
 SESSION_TTL = 12 * 3600
 LINK_TTL = 7 * 24 * 3600
+VERIFY_TTL = 2 * 24 * 3600
+RESET_TTL = 3600
 MAX_FAILS, FAIL_WINDOW = 5, 15 * 60
 
 
@@ -70,6 +72,7 @@ class Claims:
     role: str
     purpose: str
     exp: int
+    ver: int = 0       # hesabın auth_epoch değeri: artınca eski jetonlar geçersiz olur
 
 
 class TokenError(ValueError):
@@ -82,8 +85,8 @@ class Signer:
             raise ValueError("gizli anahtar en az 16 bayt olmalı")
         self._k, self._clock = secret, clock
 
-    def issue(self, sub: str, role: str, purpose: str, ttl: int) -> str:
-        body = _b64(json.dumps({"s": sub, "r": role, "p": purpose, "e": int(self._clock()) + ttl},
+    def issue(self, sub: str, role: str, purpose: str, ttl: int, ver: int = 0) -> str:
+        body = _b64(json.dumps({"s": sub, "r": role, "p": purpose, "e": int(self._clock()) + ttl, "v": ver},
                                separators=(",", ":")).encode())
         sig = _b64(hmac.new(self._k, body.encode(), hashlib.sha256).digest())
         return f"{body}.{sig}"
@@ -95,7 +98,7 @@ class Signer:
             if not hmac.compare_digest(sig, want):
                 raise TokenError("imza geçersiz")
             d = json.loads(_unb64(body))
-            c = Claims(str(d["s"]), str(d["r"]), str(d["p"]), int(d["e"]))
+            c = Claims(str(d["s"]), str(d["r"]), str(d["p"]), int(d["e"]), int(d.get("v", 0)))
         except (ValueError, KeyError, TypeError, binascii.Error) as exc:
             raise TokenError("jeton geçersiz") from exc
         if c.purpose != purpose:

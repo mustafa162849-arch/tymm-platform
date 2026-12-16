@@ -1,0 +1,41 @@
+# Canlıya alma (Docker)
+
+Gereken: Docker (Compose dahil) kurulu bir sunucu. Başka bir şey kurmanız gerekmez.
+
+```bash
+git clone https://github.com/mustafa162849-arch/tymm-platform.git && cd tymm-platform
+cp .env.example .env            # POSTGRES_PASSWORD'ü uzun rastgele bir değerle değiştirin
+# .env içinde TYMM_PUBLIC_URL'yi sitenizin adresi yapın (örn. https://tymm.ornek.com)
+docker compose up -d --build
+docker compose logs app | grep "İLK KURULUM" -A1     # öğretmen davet kodu ve editör anahtarı
+```
+
+Uygulama `http://SUNUCU:8000/app/` adresinde açılır. İlk açılışta otomatik olarak yapılanlar:
+veritabanı göçleri, program grafı, yetkisiz (RLS'ye tabi) uygulama rolü, kiracı ve rastgele gizli değerler
+(oturum imza anahtarı, öğretmen davet kodu, editör anahtarı). Hepsi `appdata` biriminde
+`/data/state.json` içinde kalır; yeniden başlatma ve güncelleme aynı değerleri kullanır.
+
+## HTTPS
+Uygulama düz HTTP sunar. Herkese açık yayında önüne bir TLS sonlandırıcı koyun (Caddy, Nginx, bulut yük
+dengeleyici). En basiti Caddy: `tymm.ornek.com { reverse_proxy localhost:8000 }` (sertifikayı kendisi alır).
+`TYMM_PUBLIC_URL` https adresiniz olmalı; e-posta bağlantıları bununla kurulur.
+
+## E-posta
+`.env` içine `TYMM_SMTP_*` değerlerini yazarsanız doğrulama ve parola sıfırlama e-postaları gerçekten gider.
+Yazmazsanız bağlantılar yalnızca uygulama loguna düşer (`docker compose logs app`); kullanıcılar e-posta almaz.
+
+## Claude soru yazarı
+`.env` içine `ANTHROPIC_API_KEY=...` ve `TYMM_AUTHOR=anthropic` yazın, `docker compose up -d` ile yenileyin.
+Yazmazsanız sahte (mock) yazar çalışır.
+
+## Güncelleme ve yedek
+```bash
+git pull && docker compose up -d --build        # göçler otomatik uygulanır
+docker compose exec db pg_dump -U postgres postgres > yedek.sql     # veritabanı yedeği
+```
+`appdata` biriminin (state.json) de yedeğini alın: kayıp olursa oturum anahtarı yenilenir (herkes çıkış yapar)
+ve uygulama rolü parolası yeniden üretilir; veri kaybolmaz.
+
+## Bilinen sınırlar
+Giriş denemesi kilidi süreç içidir; birden çok uygulama kopyası çalıştırırsanız ters vekilde de hız sınırı koyun.
+Resmî TYMM metni yüklenene kadar program grafı örnek veridir.

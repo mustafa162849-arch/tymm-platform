@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from tymm import auth as authn
 from tymm.api import create_app
+from tymm.mail import OutboxSender
 
 T0 = datetime(2026, 3, 2, 12, 0, tzinfo=UTC)
 PW = "Guvenli-parola-42"
@@ -73,9 +74,25 @@ class Clock:
 @pytest.fixture()
 def env(store):
     clk = Clock()
+    box = OutboxSender()
     app = create_app(clock=clk, editor_key="k", store=store, auth=True, auth_secret=b"s" * 32,
-                     teacher_invite="davet-kodu")
-    return TestClient(app), clk, app
+                     teacher_invite="davet-kodu", mailer=box, public_url="https://tymm.test")
+    c = TestClient(app)
+    c.outbox = box          # type: ignore[attr-defined]
+    return c, clk, app
+
+
+def token_from_mail(c, to, subject_part):
+    mails = [m for m in c.outbox.sent if m.to == to and subject_part in m.subject]
+    assert mails, f"{to} için {subject_part} e-postası yok"
+    m = re.search(r"#/[a-z-]+\?t=([\w.\-]+)", mails[-1].body)
+    assert m and mails[-1].body.count("https://tymm.test/app/#/") == 1
+    return m.group(1)
+
+
+def verify(c, email):
+    r = c.post("/auth/verify-email", json={"token": token_from_mail(c, email, "doğrula")})
+    assert r.status_code == 200, r.text
 
 
 def reg(c, role, email, name="Ada", **kw):
@@ -97,7 +114,8 @@ def teacher(c, email="o@x.com"):
 def test_register_login_me_and_generic_errors(env):
     c, _, _ = env
     lid, h = student(c, "Ada@Okul.com", 2000)
-    assert c.get("/auth/me", headers=h).json() == {"id": lid, "rol": "ogrenci", "ad": "Ada", "sinif": 6, "aktif": True}
+    assert c.get("/auth/me", headers=h).json() == {"id": lid, "rol": "ogrenci", "ad": "Ada", "sinif": 6, "aktif": True,
+                                                         "eposta_dogrulandi": False}
     ok = c.post("/auth/login", json={"email": "ada@okul.COM", "password": PW})
     assert ok.status_code == 200 and ok.json()["hesap"]["id"] == lid        # e-posta büyük/küçük harfsiz
     assert "password" not in ok.text and "hash" not in ok.text.lower()
@@ -136,7 +154,8 @@ def test_login_lockout_then_expires(env):
 
 def test_every_route_denies_anonymous_by_default(env):
     c, _, app = env
-    public = {"/healthz", "/auth/login", "/auth/register", "/curriculum/nodes"}
+    public = {"/healthz", "/auth/login", "/auth/register", "/curriculum/nodes", "/auth/verify-email",
+              "/auth/password-reset/request", "/auth/password-reset/confirm"}
     own_key = ("/editor", "/tutors", "/sos/")
     checked = 0
     for r in app.routes:
@@ -174,6 +193,7 @@ def test_session_expiry_and_token_purpose(env):
     a, ha = student(c, "a@x.com", 2000)
     code = c.get(f"/learners/{a}/guardian-code", headers=ha).json()["kod"]
     g, hg = reg(c, "veli", "g@x.com", "Veli")
+    verify(c, "g@x.com")
     assert c.post(f"/guardians/{g}/link", json={"code": ha["Authorization"][7:]}, headers=hg).status_code == 422
     assert c.get("/auth/me", headers={"Authorization": f"Bearer {code}"}).status_code == 401   # kod oturum olmaz
     clk.now += timedelta(seconds=authn.SESSION_TTL + 1)
@@ -189,6 +209,9 @@ def test_minor_guardian_link_flow_and_weekly_report(env):
 
     g, hg = reg(c, "veli", "veli@x.com", "Veli")
     other, ho = reg(c, "veli", "baska@x.com", "Başka")
+    assert c.post(f"/guardians/{g}/link", json={"code": code}, headers=hg).status_code == 403   # e-posta doğrulanmadı
+    verify(c, "veli@x.com")
+    verify(c, "baska@x.com")
     assert c.get(f"/guardians/{g}/children", headers=hg).json() == []
     assert c.get(f"/guardians/{g}/children/{kid}/weekly", headers=hg).status_code == 404
     r = c.post(f"/guardians/{g}/link", json={"code": code}, headers=hg)
@@ -238,3 +261,68 @@ def test_auth_off_keeps_legacy_endpoints(store):
     c = TestClient(create_app(auth=False, store=store))
     assert c.post("/auth/login", json={"email": "a@x.com", "password": PW}).status_code == 404
     assert c.post("/learners", json={"name": "A", "grade": 6, "birth_year": 2000}).status_code == 201
+
+
+def test_email_verification_flow(env):
+    c, _, _ = env
+    _, h = reg(c, "veli", "v@x.com", "Veli")
+    assert c.get("/auth/me", headers=h).json()["eposta_dogrulandi"] is False
+    tok = token_from_mail(c, "v@x.com", "doğrula")
+    assert c.post("/auth/verify-email", json={"token": "x" * 20}).status_code == 422
+    assert c.post("/auth/verify-email", json={"token": h["Authorization"][7:]}).status_code == 422   # oturum jetonu olmaz
+    assert c.post("/auth/verify-email", json={"token": tok}).status_code == 200
+    assert c.post("/auth/verify-email", json={"token": tok}).status_code == 200                       # eşgüçlü
+    assert c.get("/auth/me", headers=h).json()["eposta_dogrulandi"] is True
+    assert c.post("/auth/verify-email/send", headers=h).json() == {"dogrulandi": True}
+    n = len(c.outbox.sent)
+    assert c.post("/auth/verify-email/send", headers=h).status_code == 200 and len(c.outbox.sent) == n   # tekrar mail yok
+
+
+def test_verification_resend_is_rate_limited(env):
+    c, _, _ = env
+    _, h = reg(c, "veli", "v@x.com", "Veli")
+    codes = [c.post("/auth/verify-email/send", headers=h).status_code for _ in range(authn.MAX_FAILS + 1)]
+    assert codes[:authn.MAX_FAILS] == [200] * authn.MAX_FAILS and codes[-1] == 429
+
+
+def test_password_reset_flow_revokes_sessions_and_is_single_use(env):
+    c, _, _ = env
+    _, h = student(c, "a@x.com", 2000)
+    unknown = c.post("/auth/password-reset/request", json={"email": "yok@x.com"})
+    known = c.post("/auth/password-reset/request", json={"email": "A@X.com"})
+    assert unknown.status_code == known.status_code == 202 and unknown.json() == known.json()   # sızıntı yok
+    assert [m.to for m in c.outbox.sent if "sıfırlama" in m.subject] == ["a@x.com"]
+    tok = token_from_mail(c, "a@x.com", "sıfırlama")
+
+    assert c.post("/auth/password-reset/confirm", json={"token": tok, "password": "kisa"}).status_code == 422
+    assert c.post("/auth/password-reset/confirm", json={"token": h["Authorization"][7:],
+                                                        "password": "Yeni-parola-77"}).status_code == 422
+    ok = c.post("/auth/password-reset/confirm", json={"token": tok, "password": "Yeni-parola-77"})
+    assert ok.status_code == 200
+    assert c.post("/auth/password-reset/confirm", json={"token": tok, "password": "Baska-parola-88"}).status_code == 422
+    assert c.get("/auth/me", headers=h).status_code == 401                          # eski oturum düştü
+    assert c.post("/auth/login", json={"email": "a@x.com", "password": PW}).status_code == 401
+    login = c.post("/auth/login", json={"email": "a@x.com", "password": "Yeni-parola-77"})
+    assert login.status_code == 200 and login.json()["hesap"]["eposta_dogrulandi"] is True
+
+
+def test_reset_link_expires_and_requests_are_limited(env):
+    c, clk, _ = env
+    student(c, "a@x.com", 2000)
+    c.post("/auth/password-reset/request", json={"email": "a@x.com"})
+    tok = token_from_mail(c, "a@x.com", "sıfırlama")
+    clk.now += timedelta(seconds=authn.RESET_TTL + 1)
+    assert c.post("/auth/password-reset/confirm", json={"token": tok, "password": "Yeni-parola-77"}).status_code == 422
+    for _ in range(10):
+        assert c.post("/auth/password-reset/request", json={"email": "a@x.com"}).status_code == 202
+    assert len([m for m in c.outbox.sent if "sıfırlama" in m.subject]) == 1 + authn.MAX_FAILS   # posta bombası yok
+
+
+def test_logout_all_revokes_every_session(env):
+    c, _, _ = env
+    _, h1 = student(c, "a@x.com", 2000)
+    h2 = {"Authorization": "Bearer " + c.post("/auth/login", json={"email": "a@x.com", "password": PW}).json()["token"]}
+    assert c.get("/auth/me", headers=h2).status_code == 200
+    assert c.post("/auth/logout-all", headers=h1).status_code == 200
+    assert c.get("/auth/me", headers=h1).status_code == 401 and c.get("/auth/me", headers=h2).status_code == 401
+    assert c.post("/auth/login", json={"email": "a@x.com", "password": PW}).status_code == 200

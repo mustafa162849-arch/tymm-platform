@@ -1,0 +1,33 @@
+# Canlıya alma: `docker compose up -d --build`. Ayrıntı: DEPLOY.md
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?.env dosyasında POSTGRES_PASSWORD gerekli}
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      TYMM_PG_ADMIN_DSN: "host=db user=postgres password=${POSTGRES_PASSWORD} dbname=postgres"
+      TYMM_PUBLIC_URL: ${TYMM_PUBLIC_URL:-http://localhost:8000}
+      TYMM_AUTHOR: ${TYMM_AUTHOR:-mock}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      TYMM_SMTP_HOST: ${TYMM_SMTP_HOST:-}
+      TYMM_SMTP_PORT: ${TYMM_SMTP_PORT:-587}
+      TYMM_SMTP_USER: ${TYMM_SMTP_USER:-}
+      TYMM_SMTP_PASSWORD: ${TYMM_SMTP_PASSWORD:-}
+      TYMM_SMTP_FROM: ${TYMM_SMTP_FROM:-no-reply@localhost}
+    volumes: ["appdata:/data"]
+    ports: ["${PORT:-8000}:8000"]
+volumes:
+  pgdata:
+  appdata:

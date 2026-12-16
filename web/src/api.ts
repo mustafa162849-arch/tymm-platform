@@ -64,7 +64,7 @@ export async function request<T>(method: "GET" | "POST", path: string, body?: un
 
 // ---------------- tipler (sunucu yanıtlarıyla birebir) ----------------
 export type Role = "ogrenci" | "veli" | "ogretmen";
-export interface Account { id: string; rol: Role; ad: string; sinif?: number; aktif?: boolean }
+export interface Account { id: string; rol: Role; ad: string; sinif?: number; aktif?: boolean; eposta_dogrulandi?: boolean }
 export interface Login { token: string; hesap: Account }
 export interface Child { id: string; ad: string; sinif: number }
 export interface WeeklyCard { tur: string; baslik: string; metin: string; eylem: string }
@@ -155,6 +155,12 @@ export const api = {
     request<Login>("POST", "/auth/register", b),
   login: (email: string, password: string) => request<Login>("POST", "/auth/login", { email, password }),
   me: () => request<Account>("GET", "/auth/me"),
+  verifySend: () => request<{ dogrulandi: boolean; mesaj?: string }>("POST", "/auth/verify-email/send"),
+  verifyConfirm: (token: string) => request<{ dogrulandi: boolean }>("POST", "/auth/verify-email", { token }),
+  resetRequest: (email: string) => request<{ mesaj: string }>("POST", "/auth/password-reset/request", { email }),
+  resetConfirm: (token: string, password: string) =>
+    request<{ tamam: boolean }>("POST", "/auth/password-reset/confirm", { token, password }),
+  logoutAll: () => request<{ tamam: boolean }>("POST", "/auth/logout-all"),
   guardianCode: (lid: string) => request<{ kod: string; gun: number }>("GET", `${L(lid)}/guardian-code`),
   joinClass: (lid: string, code: string) =>
     request<{ sinif: { id: string; ad: string; ogretmen: string } }>("POST", `${L(lid)}/classrooms/join`, { code }),

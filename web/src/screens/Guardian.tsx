@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api, type Account, type Weekly } from "../api";
-import { ErrorBox, Loading, percent, useAsync } from "../ui";
+import { AccountMenu, ErrorBox, Loading, VerifyBanner, percent, useAsync } from "../ui";
 
 const CARD_ICON: Record<string, string> = {
   tekrar: "🔁", takdir: "🌟", hata_defteri: "📒", duzen: "🗓️", verimli_saat: "⏰", baslangic: "👋",
@@ -78,10 +78,11 @@ export function Guardian({ account, onLogout }: { account: Account; onLogout: ()
     <div className="shell">
       <header className="top">
         <span className="brand">TYMM Veli</span>
-        <span><span className="muted">{account.ad}</span> <button className="link" type="button" onClick={onLogout}>Çıkış</button></span>
+        <AccountMenu name={account.ad} onLogout={onLogout} />
       </header>
       <main>
         <h1>Çocuğumun haftası</h1>
+        <VerifyBanner account={account} required />
         {kids.loading && <Loading />}
         <ErrorBox error={kids.error} onRetry={kids.reload} />
         {kids.data && kids.data.length > 1 && (

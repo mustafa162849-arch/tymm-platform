@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { api, type Login, type Role } from "../api";
 import { ErrorBox } from "../ui";
+import { ResetRequest } from "./Account";
 
 const THIS_YEAR = new Date().getFullYear();
 const ROLE_LABEL: Record<Role, string> = { ogrenci: "Öğrenci", veli: "Veli", ogretmen: "Öğretmen" };
@@ -16,6 +17,7 @@ export function Auth({ onDone }: { onDone: (l: Login) => void }) {
   const [invite, setInvite] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  const [forgot, setForgot] = useState(false);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -39,6 +41,7 @@ export function Auth({ onDone }: { onDone: (l: Login) => void }) {
     }
   }
 
+  if (forgot) return <ResetRequest onBack={() => setForgot(false)} />;
   return (
     <main className="narrow">
       <h1>{mode === "giris" ? "Giriş yap" : "Hesap oluştur"}</h1>
@@ -95,6 +98,7 @@ export function Auth({ onDone }: { onDone: (l: Login) => void }) {
         <button className="primary" type="submit" disabled={busy}>
           {busy ? "Bekleyin…" : mode === "giris" ? "Giriş yap" : "Kayıt ol"}
         </button>
+        {mode === "giris" && <button className="link" type="button" onClick={() => setForgot(true)}>Parolamı unuttum</button>}
         <button className="link" type="button" onClick={() => { setMode(mode === "giris" ? "kayit" : "giris"); setError(null); }}>
           {mode === "giris" ? "Hesabın yok mu? Kayıt ol" : "Zaten hesabın var mı? Giriş yap"}
         </button>

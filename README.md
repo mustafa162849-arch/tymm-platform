@@ -14,6 +14,8 @@ TYMM_PG_ADMIN_DSN="host=localhost user=postgres password=... dbname=postgres" .v
 ```
 CI (GitHub Actions) her push/PR'da ruff, mypy ve `postgres:16` servisiyle tüm testleri çalıştırır.
 
+> Canlıya alma için: [DEPLOY.md](DEPLOY.md) (Docker Compose, tek komut).
+
 ## PostgreSQL ile çalıştırma
 ```bash
 # 1) Uygulama rolü (süper kullanıcı/BYPASSRLS OLMAMALI; aksi hâlde API başlamaz)
@@ -32,6 +34,7 @@ TYMM_EDITOR_KEY=<gizli> python -c "import uvicorn; from tymm.api import create_a
 | `TYMM_DATABASE_URL`, `TYMM_TENANT_ID`, `TYMM_DB_POOL_MAX` | PostgreSQL deposu |
 | `TYMM_EDITOR_KEY` | Editör uçları anahtarı (boşsa editör uçları her zaman 401) |
 | `TYMM_WEB_DIR` | Derlenmiş ön yüz klasörü (`web/dist`); verilirse `/app` altında sunulur |
+| `TYMM_PUBLIC_URL`, `TYMM_SMTP_HOST/PORT/USER/PASSWORD/FROM` | E-posta bağlantı adresi ve SMTP (yoksa bağlantılar loga yazılır) |
 | `TYMM_AUTH` | `required` (varsayılan) veya `off` (yalnız geliştirme/eski anahtar modu) |
 | `TYMM_AUTH_SECRET` | Oturum/kod imza anahtarı (≥16 bayt, rastgele). Yoksa süreç başına rastgele üretilir: yeniden başlatınca herkes çıkış yapar |
 | `TYMM_TEACHER_INVITE` | Öğretmen kaydı davet kodu (boşsa öğretmen kaydı kapalı) |
@@ -124,6 +127,10 @@ Güvenlik: `/app` yanıtlarına CSP (`script-src 'self'`, satır içi betik yok)
 bellek içi sunucu `scripts/e2e_server.py`). CI'da ayrı `web` işi.
 
 ## Kimlik ve yetki
+E-posta doğrulama (`/auth/verify-email[/send]`; veli doğrulanmadan çocuk bağlayamaz), parola sıfırlama
+(`/auth/password-reset/request|confirm`: tek kullanımlık, 1 saat, hesap var/yok sızdırmaz, istek sınırlı) ve
+`POST /auth/logout-all`. Parola değişince veya çıkış-hepsi çağrılınca hesabın `auth_epoch` değeri artar; eski oturum
+ve sıfırlama jetonları anında düşer (her istekte hesap kaydıyla karşılaştırılır).
 `POST /auth/register {role: ogrenci|veli|ogretmen, email, password, name, grade?, birth_year?, invite?}`,
 `POST /auth/login`, `GET /auth/me`. Yanıt `Authorization: Bearer <jeton>` olarak kullanılır (12 saat).
 - Parola scrypt ile saklanır (en az 10 karakter, kolay tahmin edilenler reddedilir); bilinmeyen e-postada da aynı
@@ -140,8 +147,8 @@ bellek içi sunucu `scripts/e2e_server.py`). CI'da ayrı `web` işi.
 
 ## Henüz OLMAYANLAR
 - Program grafı ÖRNEK tohumdur (`seed.py`); resmî TYMM metni ve uzman doğrulaması gerekir.
-- E-posta doğrulama ve parola sıfırlama yok (e-posta sağlayıcısı gerekir); veli kimliği yalnız bağlantı koduyla
-  bağlanır, resmî veli doğrulaması (e-Devlet vb.) yok. Oturum iptali yok (jeton 12 saat). Editör imzacı kimliği hâlâ serbest metin.
+- Veli kimliği e-posta doğrulaması + bağlantı koduyla kurulur; resmî veli doğrulaması (e-Devlet vb.) yok.
+  Editör imzacı kimliği hâlâ serbest metin.
 - Kiracı süreç başına sabittir (`TYMM_TENANT_ID`); istek başına kiracı kimlik doğrulamayla gelecek.
 - Sınır kuralları (`boundary_rule`) hâlâ koddan okunur; tablo dolduruluyor değil.
 - Canlı ders, deneme, ödeme, video, IRT, program diff: sonraki fazlar.

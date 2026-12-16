@@ -1,0 +1,121 @@
+"""Tek komutla canlıya alma: `python -m tymm.deploy` (Docker girişi).
+
+Yaptıkları (hepsi tekrar çalıştırılabilir):
+1. Veritabanını bekler, göçleri uygular, program grafını yükler.
+2. `tymm_app` uygulama rolünü (süper kullanıcı/BYPASSRLS değil) oluşturur ve yetkilerini verir.
+3. Kiracıyı oluşturur (bir kez).
+4. Gizli değerleri (oturum imza anahtarı, öğretmen davet kodu, editör anahtarı, uygulama rolü parolası) ilk
+   çalıştırmada rastgele üretir ve STATE_DIR/state.json içine (0600) yazar; sonraki başlatmalarda aynıları kullanır.
+   Ortam değişkeni verilmişse o kazanır.
+5. Uygulamayı uvicorn ile başlatır.
+"""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import sys
+import time
+from datetime import date
+from pathlib import Path
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+from .db.bootstrap import create_tenant, load_curriculum
+from .db.migrate import grant_app_role, migrate
+from .seed import seed_graph
+
+APP_ROLE = "tymm_app"
+
+
+def _state(path: Path) -> dict[str, str]:
+    if path.exists():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items()}
+    return {}
+
+
+def _write_state(path: Path, state: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+    tmp.replace(path)
+
+
+def wait_for_db(dsn: str, seconds: int = 60) -> None:
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            with psycopg.connect(dsn, connect_timeout=3) as conn:
+                conn.execute("SELECT 1")
+            return
+        except psycopg.OperationalError:
+            if time.monotonic() > end:
+                raise
+            time.sleep(1)
+
+
+def ensure_app_role(admin_dsn: str, password: str) -> None:
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (APP_ROLE,)).fetchone()
+        verb = "ALTER" if exists else "CREATE"
+        conn.execute(sql.SQL(verb + " ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {}").format(
+            sql.Identifier(APP_ROLE), sql.Literal(password)))
+
+
+def bootstrap(admin_dsn: str, state_dir: Path, env: dict[str, str] | None = None) -> dict[str, str]:
+    """Veritabanını hazırlar; uygulamanın ortam değişkenlerini döndürür (gizli değerler ilk seferde üretilir)."""
+    src = dict(os.environ if env is None else env)
+    path = state_dir / "state.json"
+    st = _state(path)
+    first = not st
+    for key, env_name in (("auth_secret", "TYMM_AUTH_SECRET"), ("teacher_invite", "TYMM_TEACHER_INVITE"),
+                          ("editor_key", "TYMM_EDITOR_KEY")):
+        st.setdefault(key, src.get(env_name) or secrets.token_urlsafe(24))
+    st.setdefault("app_password", secrets.token_urlsafe(24))
+
+    wait_for_db(admin_dsn)
+    migrate(admin_dsn)
+    ensure_app_role(admin_dsn, st["app_password"])
+    grant_app_role(admin_dsn, APP_ROLE)
+    load_curriculum(admin_dsn, seed_graph(), source_document="ÖRNEK-SEED", effective_date=date(2026, 1, 1))
+    with psycopg.connect(admin_dsn) as conn:
+        known = st.get("tenant_id") and conn.execute("SELECT 1 FROM tenant WHERE id = %s", (st["tenant_id"],)).fetchone()
+    if not known:
+        st["tenant_id"] = create_tenant(admin_dsn, src.get("TYMM_TENANT_NAME", "TYMM"))
+    _write_state(path, st)
+
+    d = {k: v for k, v in conninfo_to_dict(admin_dsn).items() if v is not None}
+    d.update(user=APP_ROLE, password=st["app_password"])
+    out = {
+        "TYMM_DATABASE_URL": make_conninfo(**d),  # type: ignore[arg-type]
+        "TYMM_TENANT_ID": st["tenant_id"],
+        "TYMM_AUTH_SECRET": src.get("TYMM_AUTH_SECRET") or st["auth_secret"],
+        "TYMM_TEACHER_INVITE": src.get("TYMM_TEACHER_INVITE") or st["teacher_invite"],
+        "TYMM_EDITOR_KEY": src.get("TYMM_EDITOR_KEY") or st["editor_key"],
+    }
+    if first:
+        print(f"[tymm] İLK KURULUM. Öğretmen davet kodu: {out['TYMM_TEACHER_INVITE']}", flush=True)
+        print(f"[tymm] Editör anahtarı: {out['TYMM_EDITOR_KEY']} (kayıt: {path})", flush=True)
+    return out
+
+
+def main() -> int:
+    admin = os.environ.get("TYMM_PG_ADMIN_DSN")
+    if not admin:
+        print("TYMM_PG_ADMIN_DSN gerekli", file=sys.stderr)
+        return 2
+    os.environ.update(bootstrap(admin, Path(os.environ.get("TYMM_STATE_DIR", "/data"))))
+    os.environ.setdefault("TYMM_WEB_DIR", "/app/web")
+    port = os.environ.get("PORT", "8000")
+    os.execvp(sys.executable, [sys.executable, "-m", "uvicorn", "tymm.api:create_app", "--factory", "--host",
+                               "0.0.0.0", "--port", port, "--proxy-headers", "--forwarded-allow-ips", "*"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
