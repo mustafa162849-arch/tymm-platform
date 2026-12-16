@@ -28,6 +28,7 @@ from . import billing, live, panels
 from . import diagnostic as dx
 from .author import AuthorError, ItemAuthor, author_from_env, build_request, generate_with_author
 from .billing import PaymentError, PayTR, PayTRConfig, Plan
+from .content.feedback import explain, hint_ladder
 from .content.seeding import lessons as lesson_catalog
 from .content.seeding import seed_content
 from .feynman import RUBRICS, FeynmanEvaluator, FeynmanSession, RuleEvaluator, SessionClosed, opening, respond
@@ -59,6 +60,7 @@ from .store import (
 )
 
 MASTERY_THRESHOLD = 0.8
+LEVELS = ("temel", "orta", "ileri")
 FEYNMAN_REFRESH_DAYS = 30
 MAX_CLASS_SIZE = 60
 CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-src https://www.paytr.com; "
@@ -75,6 +77,11 @@ def store_from_env() -> Store:
 
     return PostgresStore(dsn, os.environ.get("TYMM_TENANT_ID", ""),
                          max_size=int(os.environ.get("TYMM_DB_POOL_MAX", "10")))
+
+
+def _target_level(p: float) -> int:
+    """Ustalığa göre hedef zorluk: < 0,4 temel, < 0,65 orta, üstü ileri (yeni nesil)."""
+    return 0 if p < 0.4 else (1 if p < 0.65 else 2)
 
 
 class LearnerIn(BaseModel):
@@ -152,6 +159,7 @@ class AttemptIn(BaseModel):
     item_id: str
     chosen_index: int = Field(ge=0, le=9)
     duration_ms: int = Field(ge=0, le=3_600_000)
+    hints_used: int = Field(0, ge=0, le=5)
 
 
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,}$")
@@ -721,8 +729,7 @@ def create_app(
                 for iid in a.item_ids:
                     if iid not in done and iid in by_id:
                         it = by_id[iid]
-                        return {"item_id": it.id, "stem": it.stem, "options": [o.text for o in it.options],
-                                "kaynak": "odev", "odev_id": a.id}
+                        return {**_q_out(it), "kaynak": "odev", "odev_id": a.id}
         now = clock()
         ready = [n for n in graph.topological_order(set(graph.nodes))
                  if l.mastery.get(n, Mastery()).p < MASTERY_THRESHOLD]
@@ -730,11 +737,35 @@ def create_app(
         seen = Counter(a.item_id for a in db.activity(l.id, now - timedelta(days=30), now + timedelta(microseconds=1)))
         for node in (*grade_ok, *[n for n in ready if n not in grade_ok]):
             cands = [i for i in published if i.node_id == node]
-            if cands:       # en az çözülmüş soru önce: aynı soru art arda gelmez
-                item = min(cands, key=lambda i: seen[i.id])
-                return {"item_id": item.id, "stem": item.stem, "options": [o.text for o in item.options],
-                        "kaynak": "uyarlanabilir"}
+            if cands:       # en az çözülmüş soru önce, sonra ustalığa uygun zorluk (temel → orta → ileri)
+                target = _target_level(l.mastery.get(node, Mastery()).p)
+                item = min(cands, key=lambda i: (seen[i.id], abs(LEVELS.index(i.difficulty) - target)))
+                return {**_q_out(item), "kaynak": "uyarlanabilir"}
         raise HTTPException(404, "yayınlanmış uygun soru yok")
+
+    def _q_out(it: Item) -> dict[str, object]:
+        return {"item_id": it.id, "stem": it.stem, "options": [o.text for o in it.options], "dugum": it.node_id,
+                "zorluk": it.difficulty, "yeni_nesil": it.context_mode == "functional",
+                "ipucu_sayisi": len(hint_ladder(it))}
+
+    def _published(iid: str) -> Item:
+        rec = db.get_content(iid)
+        if rec is None or rec.state != "yayinda":
+            raise HTTPException(404, "yayınlanmış soru yok")
+        return rec.item
+
+    @app.get("/learners/{lid}/items/{iid}")
+    def get_item(lid: str, iid: str) -> dict[str, object]:
+        active_learner(lid)
+        return {**_q_out(_published(iid)), "kaynak": "ders"}
+
+    @app.get("/learners/{lid}/items/{iid}/hints/{level}")
+    def get_hint(lid: str, iid: str, level: int) -> dict[str, object]:
+        active_learner(lid)
+        hints = hint_ladder(_published(iid))
+        if not 1 <= level <= len(hints):
+            raise HTTPException(404, "bu düzeyde ipucu yok")
+        return {"seviye": level, "toplam": len(hints), "metin": hints[level - 1]}
 
     @app.post("/learners/{lid}/attempts")
     def attempt(lid: str, body: AttemptIn) -> dict[str, object]:
@@ -748,6 +779,9 @@ def create_app(
                 raise HTTPException(402, "Bugünkü ücretsiz soru hakkın doldu. Aboneliği velin başlatabilir.")
 
         def update(m: Mastery, correct: bool) -> None:
+            if correct and body.hints_used > 0:     # ipucuyla doğru: ustalık artmaz (Khan tarzı), tekrar takvimi korunur
+                m.last = now
+                return
             m.p = bkt.update(m.p, correct)
             m.stability = srs.update_stability(m.stability, correct)
             m.last = now
@@ -761,6 +795,9 @@ def create_app(
             raise HTTPException(403, "veli onayı bekleniyor: veri işlenemez") from exc
         out: dict[str, object] = {"correct": res.correct, "p_known": round(res.mastery.p, 4),
                                   "next_review": srs.next_review(now, res.mastery.stability).isoformat()}
+        rec = db.get_content(body.item_id)
+        if rec is not None:
+            out["cozum"] = explain(rec.item, body.chosen_index)
         if not res.correct:
             out["misconception"] = res.misconception
             known = MISCONCEPTIONS.get(res.misconception or "")

@@ -14,7 +14,8 @@ from .lessons import lesson_for
 from .program import program_graph
 
 DATA = Path(__file__).parent / "data" / "katalog.json"
-PER_CONCEPT = 8
+PER_CONCEPT = 18                       # 12 yalın (temel/orta) + 6 yeni nesil (ileri)
+PER_TEMPLATE = 8
 TEMPLATE_NODES = ("frac_add_diff", "eq_two_step")
 TEMPLATE_LESSONS = {
     "frac_add_diff": ("Paydaları farklı kesirleri toplama",
@@ -31,7 +32,7 @@ def build_catalog() -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     lessons: list[dict[str, Any]] = []
     for c in CONCEPTS:
-        items = build_items(c, PER_CONCEPT)
+        items = build_items(c, 12, 6)
         if len(items) < PER_CONCEPT:
             raise RuntimeError(f"{c.node}: yalnız {len(items)} soru üretilebildi")
         for it, rep in review_all(c, items, g):
@@ -42,7 +43,7 @@ def build_catalog() -> dict[str, Any]:
         seen: set[str] = set()
         made = []
         seed = 0
-        while len(seen) < PER_CONCEPT and seed < 200:
+        while len(seen) < PER_TEMPLATE and seed < 200:
             seed += 1
             rec = generate(node, g, rules.get(node), seed=seed)
             if rec.item.id in seen:
@@ -52,7 +53,7 @@ def build_catalog() -> dict[str, Any]:
             entries.append({"item": item_to_json(rec.item), "report": report_to_json(rec.report)})
         name, intro, tip = TEMPLATE_LESSONS[node]
         lessons.append(lesson_for(node, name, intro, tip, made, g))
-    return {"surum": 1, "uyari": "TASLAK içerik: resmî TYMM metniyle ve alan uzmanıyla doğrulanmadı",
+    return {"surum": 2, "uyari": "TASLAK içerik: resmî TYMM metniyle ve alan uzmanıyla doğrulanmadı",
             "sorular": entries, "dersler": lessons}
 
 

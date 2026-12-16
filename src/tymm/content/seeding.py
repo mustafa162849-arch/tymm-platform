@@ -57,6 +57,17 @@ def seed_content(store: Store) -> int:
             store.put_content(ContentRecord(item, report_from_json(e["report"])))
         store.mutate_content(item.id, _publish)
         added += 1
-    if added:
-        log.info("taslak içerik yüklendi: %d soru", added)
+    retired = retire_stale(store, {e["item"]["id"] for e in catalog()["sorular"]})
+    if added or retired:
+        log.info("taslak içerik yüklendi: %d soru, eski sürümden arşivlenen: %d", added, retired)
     return added
+
+
+def retire_stale(store: Store, current: set[str]) -> int:
+    """Katalogdan çıkmış eski sürüm katalog sorularını yayından kaldırır (arşiv; denetim izi korunur)."""
+    n = 0
+    for it in store.published_items():
+        if it.generator.startswith("katalog:") and it.id not in current:
+            store.mutate_content(it.id, lambda r: r.advance("arsiv", actor=ACTOR))
+            n += 1
+    return n

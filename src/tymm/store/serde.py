@@ -6,7 +6,7 @@ import json
 from fractions import Fraction
 from typing import Any, cast
 
-from ..model import ContextMode, Item, ItemKind, Option, Solution, Step
+from ..model import ContextMode, Difficulty, Item, ItemKind, Option, Solution, Step
 from ..review import AxisResult, Decision, ReviewReport
 
 JSON = dict[str, Any]
@@ -27,7 +27,7 @@ def item_to_json(item: Item) -> JSON:
             {"text": st.text, "before": st.before, "after": st.after, "component": st.component,
              "uses_context": st.uses_context} for st in s.steps]} for s in item.solutions],
         "cognitive_level": item.cognitive_level, "context_mode": item.context_mode,
-        "ops_used": sorted(item.ops_used), "generator": item.generator,
+        "ops_used": sorted(item.ops_used), "generator": item.generator, "difficulty": item.difficulty,
     }
 
 
@@ -41,6 +41,7 @@ def item_from_json(d: JSON) -> Item:
         solutions=[Solution(s["strategy"], tuple(Step(**st) for st in s["steps"])) for s in d["solutions"]],
         cognitive_level=d["cognitive_level"], context_mode=cast(ContextMode, d["context_mode"]),
         ops_used=set(d["ops_used"]), generator=d["generator"],
+        difficulty=cast(Difficulty, d.get("difficulty", "orta")),
     )
 
 

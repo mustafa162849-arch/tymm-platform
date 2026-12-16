@@ -356,3 +356,34 @@ test("yeni öğrenci gerçek içerik görür: Bugün görevleri, ders videosu, s
   await expect(page.getByRole("group", { name: "Şıklar" }).getByRole("button")).toHaveCount(4);
   expect(errors).toEqual([]);
 });
+
+test("çözümlü soru: ipucu merdiveni, adım adım iki yol, şık açıklaması, video çözüm; ders özeti ve kontrol", async ({ page }) => {
+  const errors = watch(page);
+  await signup(page, "Öğrenci", "Deniz");
+  await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
+  await page.getByRole("link", { name: "Soru", exact: true }).click();
+  await expect(page.getByLabel("Soru bilgisi")).toContainText(/Temel|Orta|Yeni nesil/);
+  await page.getByRole("button", { name: /İpucu al/ }).click();
+  await expect(page.getByLabel("İpuçları").locator("li")).toHaveCount(1);
+  await expect(page.getByLabel("İpuçları")).toContainText(/Nereden başlamalı|Ne isteniyor/);
+  await page.getByRole("group", { name: "Şıklar" }).getByRole("button").first().click();
+  const sol = page.getByRole("region", { name: "Çözüm" });
+  await expect(sol).toContainText("Doğru cevap:");
+  await expect(sol.getByRole("tab")).toHaveCount(2);
+  await sol.getByRole("tab").nth(1).click();
+  await expect(sol.getByRole("tabpanel").locator("li").first()).toBeVisible();
+  await sol.getByText("Neden diğer şıklar yanlış?").click();
+  await expect(sol.locator(".why li")).toHaveCount(4);
+  await sol.getByRole("button", { name: /Video çözümü izle/ }).click();
+  await expect(sol.getByTestId("anlatim")).toBeVisible();
+  await expect(page.getByRole("button", { name: /İpucu al|Bir ipucu daha/ })).toHaveCount(0);   // cevap sonrası ipucu kapalı
+
+  await page.goto("/app/#/ders?dugum=frac_mul");
+  await expect(page.getByLabel("Konu özeti")).toContainText("Sık yapılan hatalar");
+  await expect(page.getByText("Anladın mı? Kontrol sorusu 1 / 3")).toBeVisible();
+  await page.getByRole("group", { name: "Şıklar" }).getByRole("button").nth(2).click();
+  await expect(page.getByRole("region", { name: "Çözüm" })).toContainText("Doğru cevap:");
+  await page.getByRole("button", { name: "Sonraki kontrol sorusu" }).click();
+  await expect(page.getByText("Anladın mı? Kontrol sorusu 2 / 3")).toBeVisible();
+  expect(errors).toEqual([]);
+});
