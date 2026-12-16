@@ -89,9 +89,25 @@ export interface ClassAssignment {
 export interface NodeInfo { id: string; ad: string; sinif: number | null; feynman: boolean; ders: boolean; taslak: boolean }
 export interface VideoSummary { node_id: string; ad: string; sinif: number | null; baslik: string; sahne: number }
 export interface Beat { narration: string; equation?: string | null }
-export interface VideoLesson { node_id: string; title: string; ad: string; sinif: number | null; taslak: boolean; beats: Beat[] }
+export interface LessonSummary { kural: string; ornek: string; adimlar: string[]; cevap: string; sik_hatalar: string[]; ipucu: string; stratejiler: string[] }
+export interface VideoLesson {
+  node_id: string; title: string; ad: string; sinif: number | null; taslak: boolean; beats: Beat[];
+  ozet?: LessonSummary; kontrol?: string[];
+}
 export interface NewLearner { id: string; status: "aktif" | "beklemede"; veli_onayi_gerekli: boolean }
-export interface Question { item_id: string; stem: string; options: string[]; kaynak?: "odev" | "uyarlanabilir"; odev_id?: string }
+export type Difficulty = "temel" | "orta" | "ileri";
+export interface Question {
+  item_id: string; stem: string; options: string[]; kaynak?: "odev" | "uyarlanabilir" | "ders"; odev_id?: string;
+  dugum?: string; zorluk?: Difficulty; yeni_nesil?: boolean; ipucu_sayisi?: number;
+}
+export interface SolutionStep { metin: string; once: string; sonra: string; baglam: boolean }
+export interface Solution { strateji: string; ad: string; adimlar: SolutionStep[] }
+export interface OptionWhy { metin: string; dogru: boolean; secilen: boolean; neden: string; yanilgi: string | null }
+export interface Explanation {
+  dogru_index: number; dogru_metin: string; zorluk: Difficulty; cozumler: Solution[]; siklar: OptionWhy[];
+  video: { node_id: string; title: string; beats: Beat[] };
+}
+export interface Hint { seviye: number; toplam: number; metin: string }
 export interface AttemptResult {
   correct: boolean;
   p_known: number;
@@ -99,6 +115,7 @@ export interface AttemptResult {
   misconception?: string | null;
   misconception_text?: string | null;
   remediation?: string[];
+  cozum?: Explanation;
 }
 export interface PlanTask { tur: string; dugum: string | null; dk: number; neden: string }
 export interface Plan {
@@ -209,8 +226,11 @@ export const api = {
   video: (node: string) => request<VideoLesson>("GET", `/lessons/${encodeURIComponent(node)}`),
   plan: (lid: string, minutes: number) => request<Plan>("GET", `${L(lid)}/plan/today?minutes=${minutes}`),
   nextItem: (lid: string) => request<Question>("GET", `${L(lid)}/next-item`),
-  attempt: (lid: string, item_id: string, chosen_index: number, duration_ms: number) =>
-    request<AttemptResult>("POST", `${L(lid)}/attempts`, { item_id, chosen_index, duration_ms }),
+  attempt: (lid: string, item_id: string, chosen_index: number, duration_ms: number, hints_used = 0) =>
+    request<AttemptResult>("POST", `${L(lid)}/attempts`, { item_id, chosen_index, duration_ms, hints_used }),
+  item: (lid: string, item_id: string) => request<Question>("GET", `${L(lid)}/items/${encodeURIComponent(item_id)}`),
+  hint: (lid: string, item_id: string, level: number) =>
+    request<Hint>("GET", `${L(lid)}/items/${encodeURIComponent(item_id)}/hints/${level}`),
   progress: (lid: string) => request<ProgressRow[]>("GET", `${L(lid)}/progress`),
   assignments: (lid: string) => request<AssignmentRow[]>("GET", `${L(lid)}/assignments`),
   diagCurrent: (lid: string) => request<Diagnostic | null>("GET", `${L(lid)}/diagnostics-current`),

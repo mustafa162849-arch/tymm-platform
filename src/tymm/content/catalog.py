@@ -614,7 +614,7 @@ add(Concept(
     "circle_area", "Dairenin alanı", 7,
     "Dairenin alanı π × r × r formülüyle bulunur; bu sorularda π = 3 alınır.",
     "r² demek r × r demektir; r × 2 değildir.",
-    lambda r: {"r": r.randint(2, 15)},
+    lambda r: {"r": r.randint(2, 25)},
     lambda p: f"3*{n(p,'r')}*{n(p,'r')}",
     lambda p: f"Yarıçapı {n(p,'r')} cm olan dairenin alanı kaç cm²'dir? (π = 3 alınız.)",
     lambda p, t: [
@@ -624,7 +624,7 @@ add(Concept(
      Mis("KARE_UNUT", "r'nin karesini almaz", lambda p: 3 * p["r"]),
      Mis("R_IKI", "r² yerine 2r yazar", lambda p: 3 * 2 * p["r"]),
      Mis("CAP_KARE", "Çapın karesini kullanır", lambda p: 3 * 4 * p["r"] * p["r"])),
-    max_abs=1000,
+    max_abs=2000,
 ))
 
 
@@ -915,7 +915,9 @@ add(Concept(
 
 
 def _draw_work(r: random.Random) -> dict[str, int] | None:
-    a, b = r.choice([(6, 3), (12, 4), (20, 5), (30, 6), (12, 6), (15, 10), (60, 20), (24, 8), (18, 9), (40, 10), (36, 9)])
+    a, b = r.choice([(6, 3), (12, 4), (20, 5), (30, 6), (12, 6), (15, 10), (60, 20), (24, 8), (18, 9), (40, 10), (36, 9),
+                    (10, 15), (20, 30), (12, 24), (4, 12), (6, 12), (10, 40), (21, 28), (8, 24), (15, 30),
+                    (14, 35)])
     return {"a": a, "b": b} if r.random() < 2 else None
 
 

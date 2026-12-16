@@ -7,6 +7,7 @@ from typing import Literal
 
 ItemKind = Literal["compute", "equation"]
 ContextMode = Literal["none", "functional", "costume"]
+Difficulty = Literal["temel", "orta", "ileri"]
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class Item:
     context_mode: ContextMode = "none"
     ops_used: set[str] = field(default_factory=set)
     generator: str = "sablon:v1"
+    difficulty: Difficulty = "orta"
 
     @property
     def correct(self) -> Option:

@@ -87,7 +87,7 @@ export function App() {
   let screen;
   switch (route.name) {
     case "soru": screen = <Practice lid={account.id} names={names} />; break;
-    case "ders": screen = <Lesson node={route.node} grade={account.sinif ?? null} />; break;
+    case "ders": screen = <Lesson node={route.node} grade={account.sinif ?? null} lid={account.id} />; break;
     case "tani": screen = <Diagnostic lid={account.id} />; break;
     case "feynman": screen = <Feynman key={route.node ?? ""} lid={account.id} node={route.node} nodes={nodes} />; break;
     case "sos": screen = <Sos lid={account.id} />; break;
