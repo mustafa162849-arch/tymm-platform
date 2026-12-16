@@ -59,3 +59,11 @@ Anahtar yokken bağlantılar yalnız uygulama loguna yazılır. Gerçek gönderi
 - Genel SMTP: `TYMM_SMTP_HOST/PORT/USER/PASSWORD` (+ `TYMM_MAIL_FROM`)
 Sağlayıcıyı `TYMM_MAIL_PROVIDER=resend|brevo|smtp|console` ile zorlayabilirsiniz. API gönderimi arka planda yapılır,
 429/5xx'te 3 kez yeniden dener; eksik gönderen adresi açılışta hata verir (sessiz kayıp olmaz).
+
+## Ödeme (PayTR)
+
+Mağaza bilgileri ortam değişkeni olarak verilir (kodda/depoda tutulmaz): `PAYTR_MERCHANT_ID`, `PAYTR_MERCHANT_KEY`,
+`PAYTR_MERCHANT_SALT`. Varsayılan **test modudur**; canlıya geçmek için `TYMM_PAYTR_TEST=0`.
+PayTR panelinde **Bildirim URL**: `https://<adresiniz>/paytr/callback` (yalnız doğru hash'e "OK" döner, yinelenenler tek kez uygulanır).
+Fiyatlar: `TYMM_PLANS='[{"code":"aylik","name":"TYMM Plus (aylık)","tl":"149.00","days":31}]'` (varsayılanlar yer tutucudur).
+Ücretsiz plan sınırı için `TYMM_PAYWALL=on` (günde 10 soru; öğretmen ödevi ve abonelik sınırsız). Kapalıyken ödeme yalnız abonelik kaydı tutar.

@@ -152,6 +152,12 @@ export type LiveLessonRow = {
   durum: "planli" | "acik" | "bitti" | "iptal"; katildi?: boolean; katilan?: number; hedef?: number;
 };
 
+export type PlansInfo = {
+  planlar: { kod: string; ad: string; tutar_tl: string; gun: number }[];
+  odeme_hazir: boolean; test_modu: boolean; ucretsiz_gunluk_soru: number | null;
+};
+export type Entitlement = { aktif: boolean; bitis: string | null };
+
 const C = (cid: string) => `/classrooms/${encodeURIComponent(cid)}`;
 const G = (gid: string) => `/guardians/${encodeURIComponent(gid)}`;
 
@@ -190,6 +196,11 @@ export const api = {
   lessons: (lid: string) => request<LiveLessonRow[]>("GET", `${L(lid)}/live-lessons`),
   joinLesson: (lid: string, id: string) =>
     request<{ url: string }>("POST", `${L(lid)}/live-lessons/${encodeURIComponent(id)}/join`),
+  plans: () => request<PlansInfo>("GET", "/plans"),
+  childEntitlement: (gid: string, lid: string) =>
+    request<Entitlement>("GET", `${G(gid)}/children/${encodeURIComponent(lid)}/entitlement`),
+  checkout: (gid: string, learner_id: string, plan_code: string, phone: string, address: string) =>
+    request<{ odeme_adresi: string }>("POST", `${G(gid)}/checkout`, { learner_id, plan_code, phone, address }),
   nodes: () => request<NodeInfo[]>("GET", "/curriculum/nodes"),
   plan: (lid: string, minutes: number) => request<Plan>("GET", `${L(lid)}/plan/today?minutes=${minutes}`),
   nextItem: (lid: string) => request<Question>("GET", `${L(lid)}/next-item`),

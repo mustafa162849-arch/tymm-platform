@@ -9,6 +9,7 @@ from collections.abc import Callable
 from datetime import date, datetime
 from typing import TypeVar
 
+from ..billing import entitlement_end
 from ..diagnostic import DiagnosticSession, mastery_writes
 from ..feynman.session import FeynmanSession, Turn
 from ..graph import CurriculumGraph
@@ -30,6 +31,7 @@ from .base import (
     LiveLesson,
     Mastery,
     NotFound,
+    Order,
     SosWorld,
 )
 
@@ -55,6 +57,8 @@ class InMemoryStore:
         self._classes: dict[str, Classroom] = {}
         self._assignments: dict[str, Assignment] = {}
         self._lessons: dict[str, LiveLesson] = {}
+        self._orders: dict[str, Order] = {}
+        self._entitlements: dict[str, datetime] = {}
         self._attendance: dict[str, dict[str, datetime]] = {}
 
     def _log_mastery(self, lid: str, node: str, p: float, at: datetime) -> None:
@@ -451,6 +455,49 @@ class InMemoryStore:
     def attendance(self, lesson_id: str) -> dict[str, datetime]:
         with self._lock:
             return dict(self._attendance.get(lesson_id, {}))
+
+    def create_order(self, merchant_oid: str, buyer_id: str, learner_id: str, plan_code: str, amount_kurus: int,
+                     test_mode: bool, at: datetime) -> Order:
+        with self._lock:
+            if self.account(buyer_id) is None or learner_id not in self._learners:
+                raise NotFound(learner_id)
+            if merchant_oid in self._orders:
+                raise Conflict(merchant_oid)
+            o = Order(str(uuid.uuid4()), merchant_oid, buyer_id, learner_id, plan_code, amount_kurus, "bekliyor",
+                      test_mode, at)
+            self._orders[merchant_oid] = o
+            return o
+
+    def get_order(self, merchant_oid: str) -> Order | None:
+        with self._lock:
+            return self._orders.get(merchant_oid)
+
+    def list_orders(self, buyer_id: str) -> list[Order]:
+        with self._lock:
+            return sorted((o for o in self._orders.values() if o.buyer_id == buyer_id),
+                          key=lambda o: o.created_at, reverse=True)
+
+    def settle_order(self, merchant_oid: str, ok: bool, total_kurus: int, reason: str | None, days: int,
+                     at: datetime) -> tuple[Order, bool]:
+        with self._lock:
+            o = self._orders.get(merchant_oid)
+            if o is None:
+                raise NotFound(merchant_oid)
+            if o.status != "bekliyor":
+                return o, False
+            if ok and total_kurus != o.amount_kurus:
+                ok, reason = False, f"tutar uyuşmuyor ({total_kurus} != {o.amount_kurus})"
+            if ok:
+                o = dataclasses.replace(o, status="odendi", settled_at=at)
+                self._entitlements[o.learner_id] = entitlement_end(at, self._entitlements.get(o.learner_id), days)
+            else:
+                o = dataclasses.replace(o, status="basarisiz", settled_at=at, failed_reason=(reason or "")[:200] or None)
+            self._orders[merchant_oid] = o
+            return o, True
+
+    def entitlement_until(self, lid: str) -> datetime | None:
+        with self._lock:
+            return self._entitlements.get(lid)
 
     def learner_assignments(self, lid: str) -> list[Assignment]:
         with self._lock:

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from ..billing import entitlement_end
 from ..diagnostic import DiagnosticSession, from_json, mastery_writes, to_json
 from ..feynman.session import (
     FeynmanSession,
@@ -49,6 +51,7 @@ from .base import (
     LiveLesson,
     Mastery,
     NotFound,
+    Order,
     SosWorld,
 )
 from .serde import content_hash, item_from_json, item_to_json, report_from_json, report_to_json
@@ -918,6 +921,84 @@ class PostgresStore:
         with self._tx() as conn:
             return {str(r[0]): r[1] for r in conn.execute(
                 "SELECT learner_id, joined_at FROM live_attendance WHERE lesson_id = %s", (lu,))}
+
+    _ORDER_COLS = ("SELECT id, merchant_oid, buyer_id, learner_id, plan_code, amount_kurus, status, test_mode, "
+                   "created_at, settled_at, failed_reason FROM payment_order ")
+
+    @staticmethod
+    def _order(r: tuple[Any, ...]) -> Order:
+        return Order(str(r[0]), r[1], str(r[2]), str(r[3]), r[4], r[5], r[6], r[7], r[8], r[9], r[10])
+
+    def create_order(self, merchant_oid: str, buyer_id: str, learner_id: str, plan_code: str, amount_kurus: int,
+                     test_mode: bool, at: datetime) -> Order:
+        bu, lu = _uuid(buyer_id), _uuid(learner_id)
+        with self._tx() as conn:
+            if bu is None or lu is None or conn.execute(
+                    "SELECT count(*) FROM account WHERE id IN (%s,%s) AND status <> 'silindi'", (bu, lu)
+            ).fetchone() != ((1 if bu == lu else 2),):
+                raise NotFound(learner_id)
+            try:
+                with conn.transaction():
+                    r = conn.execute(
+                        "INSERT INTO payment_order(tenant_id, merchant_oid, buyer_id, learner_id, plan_code, amount_kurus, "
+                        "test_mode, created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                        (self._tenant, merchant_oid, bu, lu, plan_code, amount_kurus, test_mode, at)).fetchone()
+            except psycopg.errors.UniqueViolation as e:
+                raise Conflict(merchant_oid) from e
+            assert r is not None
+            self._audit(conn, "siparis_olustu", "payment_order", r[0], None,
+                        {"plan": plan_code, "tutar_kurus": amount_kurus, "test": test_mode})
+            return Order(str(r[0]), merchant_oid, buyer_id, learner_id, plan_code, amount_kurus, "bekliyor", test_mode, at)
+
+    def get_order(self, merchant_oid: str) -> Order | None:
+        with self._tx() as conn:
+            r = conn.execute(self._ORDER_COLS + "WHERE merchant_oid = %s", (merchant_oid,)).fetchone()
+            return None if r is None else self._order(r)
+
+    def list_orders(self, buyer_id: str) -> list[Order]:
+        bu = _uuid(buyer_id)
+        if bu is None:
+            return []
+        with self._tx() as conn:
+            return [self._order(r) for r in conn.execute(
+                self._ORDER_COLS + "WHERE buyer_id = %s ORDER BY created_at DESC, id", (bu,))]
+
+    def settle_order(self, merchant_oid: str, ok: bool, total_kurus: int, reason: str | None, days: int,
+                     at: datetime) -> tuple[Order, bool]:
+        with self._tx() as conn:
+            r = conn.execute(self._ORDER_COLS + "WHERE merchant_oid = %s FOR UPDATE", (merchant_oid,)).fetchone()
+            if r is None:
+                raise NotFound(merchant_oid)
+            o = self._order(r)
+            if o.status != "bekliyor":
+                return o, False                      # PayTR yinelenen bildirim: ikinci uygulama yok
+            if ok and total_kurus != o.amount_kurus:
+                ok, reason = False, f"tutar uyuşmuyor ({total_kurus} != {o.amount_kurus})"
+            lu = uuid.UUID(o.learner_id)
+            if ok:
+                cur = conn.execute("SELECT valid_until FROM entitlement WHERE learner_id = %s FOR UPDATE", (lu,)).fetchone()
+                end = entitlement_end(at, cur[0] if cur else None, days)
+                conn.execute("INSERT INTO entitlement(tenant_id, learner_id, valid_until) VALUES (%s,%s,%s) "
+                             "ON CONFLICT (learner_id) DO UPDATE SET valid_until = EXCLUDED.valid_until",
+                             (self._tenant, lu, end))
+                conn.execute("UPDATE payment_order SET status='odendi', settled_at=%s WHERE id=%s", (at, uuid.UUID(o.id)))
+                o = dataclasses.replace(o, status="odendi", settled_at=at)
+            else:
+                reason = (reason or "")[:200] or None
+                conn.execute("UPDATE payment_order SET status='basarisiz', settled_at=%s, failed_reason=%s WHERE id=%s",
+                             (at, reason, uuid.UUID(o.id)))
+                o = dataclasses.replace(o, status="basarisiz", settled_at=at, failed_reason=reason)
+            self._audit(conn, "siparis_odendi" if ok else "siparis_basarisiz", "payment_order", o.id, None,
+                        {"tutar_kurus": total_kurus, "neden": o.failed_reason})
+            return o, True
+
+    def entitlement_until(self, lid: str) -> datetime | None:
+        lu = _uuid(lid)
+        if lu is None:
+            return None
+        with self._tx() as conn:
+            r = conn.execute("SELECT valid_until FROM entitlement WHERE learner_id = %s", (lu,)).fetchone()
+            return None if r is None else r[0]
 
     def learner_assignments(self, lid: str) -> list[Assignment]:
         lu = _uuid(lid)

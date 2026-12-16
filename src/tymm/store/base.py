@@ -139,6 +139,21 @@ class LiveLesson:
 
 
 @dataclass(frozen=True)
+class Order:
+    id: str
+    merchant_oid: str
+    buyer_id: str
+    learner_id: str
+    plan_code: str
+    amount_kurus: int
+    status: str            # bekliyor | odendi | basarisiz
+    test_mode: bool
+    created_at: datetime
+    settled_at: datetime | None = None
+    failed_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class AttemptOutcome:
     node_id: str
     correct: bool
@@ -267,6 +282,25 @@ class Store(Protocol):
     def attendance(self, lesson_id: str) -> dict[str, datetime]:
         """Öğrenci kimliği -> ilk giriş zamanı."""
         ...
+
+    def create_order(self, merchant_oid: str, buyer_id: str, learner_id: str, plan_code: str, amount_kurus: int,
+                     test_mode: bool, at: datetime) -> Order:
+        """Hesaplardan biri yoksa NotFound; merchant_oid yinelenirse Conflict."""
+        ...
+
+    def get_order(self, merchant_oid: str) -> Order | None: ...
+
+    def list_orders(self, buyer_id: str) -> list[Order]:
+        """Alıcının siparişleri, yeniden eskiye."""
+        ...
+
+    def settle_order(self, merchant_oid: str, ok: bool, total_kurus: int, reason: str | None, days: int,
+                     at: datetime) -> tuple[Order, bool]:
+        """Bildirimi tek sefer uygular (eşgüçlü): (sipariş, ilk_kez_mi). ok ve tutar eşleşirse 'odendi' ve erişim
+        süresi uzar; tutar uyuşmazsa 'basarisiz' (erişim verilmez). Bilinmeyen sipariş için NotFound."""
+        ...
+
+    def entitlement_until(self, lid: str) -> datetime | None: ...
 
     def record_attempt(self, lid: str, item_id: str, chosen_index: int, duration_ms: int, at: datetime,
                        update: Callable[[Mastery, bool], None]) -> AttemptOutcome:

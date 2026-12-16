@@ -12,6 +12,7 @@ from .base import (
     LiveLesson,
     Mastery,
     NotFound,
+    Order,
     SosWorld,
     Store,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "LiveLesson",
     "Mastery",
     "NotFound",
+    "Order",
     "SosWorld",
     "Store",
 ]

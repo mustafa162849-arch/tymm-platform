@@ -10,18 +10,21 @@ import logging
 import os
 import re
 import secrets
+import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from . import auth as authn
+from . import billing, live, panels
 from . import diagnostic as dx
-from . import live, panels
 from .author import AuthorError, ItemAuthor, author_from_env, build_request, generate_with_author
+from .billing import PaymentError, PayTR, PayTRConfig, Plan
 from .feynman import RUBRICS, FeynmanEvaluator, FeynmanSession, RuleEvaluator, SessionClosed, opening, respond
 from .graph import GraphError, remediation_plan
 from .learner import bkt, notify, planner, srs
@@ -45,6 +48,7 @@ from .store import (
     LiveLesson,
     Mastery,
     NotFound,
+    Order,
     SosWorld,
     Store,
 )
@@ -52,7 +56,7 @@ from .store import (
 MASTERY_THRESHOLD = 0.8
 FEYNMAN_REFRESH_DAYS = 30
 MAX_CLASS_SIZE = 60
-CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; "
+CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-src https://www.paytr.com; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 log = logging.getLogger("tymm.api")
 
@@ -197,6 +201,13 @@ class AssignmentIn(BaseModel):
     learner_ids: list[str] | None = Field(default=None, max_length=MAX_CLASS_SIZE)
 
 
+class CheckoutIn(BaseModel):
+    learner_id: str = Field(min_length=1, max_length=64)
+    plan_code: str = Field(min_length=1, max_length=32)
+    phone: str = Field(min_length=7, max_length=20)
+    address: str = Field(min_length=10, max_length=200)
+
+
 class LiveLessonIn(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     starts_at: datetime
@@ -212,6 +223,9 @@ def create_app(
     auth_secret: bytes | None = None,
     teacher_invite: str | None = None,
     mailer: MailSender | None = None,
+    paytr: PayTR | None = None,
+    plans: dict[str, Plan] | None = None,
+    paywall: bool | None = None,
     public_url: str | None = None,
     store: Store | None = None,
     author: ItemAuthor | None = None,
@@ -241,7 +255,7 @@ def create_app(
                 ).rstrip("/")
     invite = teacher_invite if teacher_invite is not None else os.environ.get("TYMM_TEACHER_INVITE", "")
     own_key_prefixes = ("/editor", "/tutors", "/sos/")          # kendi anahtarlarıyla korunur
-    public = ("/healthz", "/auth/login", "/auth/register", "/auth/verify-email", "/auth/password-reset/request",
+    public = ("/plans", "/paytr/callback", "/odeme/tamam", "/odeme/basarisiz", "/healthz", "/auth/login", "/auth/register", "/auth/verify-email", "/auth/password-reset/request",
               "/auth/password-reset/confirm", "/curriculum/nodes", "/app", "/docs", "/openapi.json")
 
     def authz(request: Request) -> None:
@@ -274,6 +288,11 @@ def create_app(
         if head == "classrooms" and c.role == "ogretmen":
             return
         raise HTTPException(403, "bu işlem için yetkin yok")
+
+    plan_catalog = plans if plans is not None else billing.plans_from_env()
+    pay_cfg = PayTRConfig.from_env()
+    pay: PayTR | None = paytr if paytr is not None else (PayTR(pay_cfg) if pay_cfg else None)
+    paywall_on = paywall if paywall is not None else os.environ.get("TYMM_PAYWALL", "").lower() == "on"
 
     app = FastAPI(title="TYMM platform", version="0.4.0", lifespan=lifespan, dependencies=[Depends(authz)])
 
@@ -622,8 +641,14 @@ def create_app(
 
     @app.post("/learners/{lid}/attempts")
     def attempt(lid: str, body: AttemptIn) -> dict[str, object]:
-        active_learner(lid)
+        l0 = active_learner(lid)
         now = clock()
+        if paywall_on and not _entitled(l0.id, now) and not any(
+                body.item_id in a.item_ids for a in db.learner_assignments(l0.id)):      # öğretmen ödevi her zaman açık
+            day0 = now.astimezone(TRT).replace(hour=0, minute=0, second=0, microsecond=0)
+            if sum(1 for x in db.activity(l0.id, day0, now + timedelta(microseconds=1)) if x.kind == "calisma") \
+                    >= FREE_DAILY_ATTEMPTS:
+                raise HTTPException(402, "Bugünkü ücretsiz soru hakkın doldu. Aboneliği velin başlatabilir.")
 
         def update(m: Mastery, correct: bool) -> None:
             m.p = bkt.update(m.p, correct)
@@ -1200,6 +1225,114 @@ def create_app(
             done = sum(1 for r in rows if r["durum"] == "tamamlandi")
             out.append({**_assignment_out(a), "ilerleme": rows, "tamamlayan": done, "hedef": len(rows)})
         return out
+
+    # ---------------- abonelik ve ödeme (PayTR) ----------------
+    FREE_DAILY_ATTEMPTS = 10
+    TRT = timezone(timedelta(hours=3))
+
+    def _entitled(lid: str, now: datetime) -> bool:
+        until = db.entitlement_until(lid)
+        return until is not None and until > now
+
+    @app.get("/plans")
+    def list_plans() -> dict[str, object]:
+        return {"planlar": [{"kod": p.code, "ad": p.name, "tutar_tl": billing.tl(p.amount_kurus), "gun": p.days}
+                            for p in plan_catalog.values()],
+                "odeme_hazir": pay is not None, "test_modu": bool(pay and pay.cfg.test_mode),
+                "ucretsiz_gunluk_soru": FREE_DAILY_ATTEMPTS if paywall_on else None}
+
+    @app.get("/learners/{lid}/entitlement")
+    def entitlement(lid: str) -> dict[str, object]:
+        l = get_learner(lid)
+        until = db.entitlement_until(l.id)
+        now = clock()
+        return {"aktif": until is not None and until > now, "bitis": until.isoformat() if until else None,
+                "ucretsiz_sinir": FREE_DAILY_ATTEMPTS if paywall_on else None}
+
+    def _client_ip(request: Request) -> str:
+        fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        return fwd or (request.client.host if request.client else "127.0.0.1")
+
+    def _order_out(o: Order) -> dict[str, object]:
+        return {"id": o.id, "ogrenci_id": o.learner_id, "plan": o.plan_code, "tutar_tl": billing.tl(o.amount_kurus),
+                "durum": o.status, "test": o.test_mode, "tarih": o.created_at.isoformat(), "neden": o.failed_reason}
+
+    @app.post("/guardians/{gid}/checkout", status_code=201)
+    def checkout(gid: str, body: CheckoutIn, request: Request) -> dict[str, object]:
+        l = _child(gid, body.learner_id)
+        plan = plan_catalog.get(body.plan_code)
+        if plan is None:
+            raise HTTPException(404, "plan yok")
+        if pay is None:
+            raise HTTPException(503, "ödeme henüz yapılandırılmadı")
+        buyer = db.account(gid)
+        if buyer is None or not buyer.email:
+            raise HTTPException(409, "ödeme için hesapta e-posta gerekli")
+        phone = re.sub(r"[\s()+-]", "", body.phone)
+        if not phone.isdigit() or not 10 <= len(phone) <= 15:
+            raise HTTPException(422, "telefon geçersiz")
+        now = clock()
+        oid = "tymm" + secrets.token_hex(12)
+        base = base_url.rstrip("/")
+        order = db.create_order(oid, gid, l.id, plan.code, plan.amount_kurus, pay.cfg.test_mode, now)
+        try:
+            url = pay.checkout_token(oid=oid, email=buyer.email, amount_kurus=plan.amount_kurus, plan_name=plan.name,
+                                     ip=_client_ip(request), name=buyer.name, phone=phone, address=body.address.strip(),
+                                     ok_url=f"{base}/odeme/tamam", fail_url=f"{base}/odeme/basarisiz")
+        except PaymentError as exc:
+            db.settle_order(oid, False, 0, str(exc), 0, now)
+            log.error("PayTR jeton hatası: %s", exc)
+            raise HTTPException(502, "ödeme sağlayıcısına ulaşılamadı, biraz sonra tekrar dene") from exc
+        return {"siparis": _order_out(order), "odeme_adresi": url}
+
+    @app.get("/guardians/{gid}/children/{lid}/entitlement")
+    def child_entitlement(gid: str, lid: str) -> dict[str, object]:
+        l = _child(gid, lid)
+        until = db.entitlement_until(l.id)
+        return {"aktif": until is not None and until > clock(), "bitis": until.isoformat() if until else None}
+
+    @app.get("/guardians/{gid}/orders")
+    def guardian_orders(gid: str) -> list[dict[str, object]]:
+        return [_order_out(o) for o in db.list_orders(gid)]
+
+    @app.post("/paytr/callback", response_class=PlainTextResponse)
+    async def paytr_callback(request: Request) -> str:
+        """PayTR bildirimi. Yalnız geçerli hash 'OK' alır; yinelenenler idempotent (tek uygulama)."""
+        if pay is None:
+            raise HTTPException(503, "ödeme yapılandırılmadı")
+        raw = (await request.body())[:8192].decode("utf-8", "replace")
+        f = {k: v[0] for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
+        oid, status, total, given = (f.get("merchant_oid", ""), f.get("status", ""), f.get("total_amount", ""),
+                                     f.get("hash", ""))
+        if not (oid and status and given) or not pay.valid_callback(oid, status, total, given):
+            log.warning("PayTR bildirimi geçersiz hash: oid=%s", oid[:40])
+            raise HTTPException(400, "hash geçersiz")
+        order = db.get_order(oid)
+        if order is None:
+            log.warning("PayTR bildirimi bilinmeyen sipariş: %s", oid)
+            return "OK"                    # yeniden denemeyi durdur; elle incelenir
+        ok = status == "success"
+        reason = f.get("failed_reason_msg") or f.get("failed_reason_code")
+        if ok and f.get("test_mode") == "1" and not order.test_mode:
+            ok, reason = False, "canlı siparişe test ödemesi geldi"
+        try:
+            total_kurus = int(total)
+        except ValueError:
+            total_kurus, ok, reason = -1, False, "tutar okunamadı"
+        days = plan_catalog[order.plan_code].days if order.plan_code in plan_catalog else 31
+        db.settle_order(oid, ok, total_kurus, reason, days, clock())
+        return "OK"
+
+    def _return_page(msg: str) -> HTMLResponse:
+        return HTMLResponse(f"<!doctype html><meta charset=utf-8><body style='font-family:sans-serif;padding:1.5rem'><p>{msg}</p>")
+
+    @app.get("/odeme/tamam", response_class=HTMLResponse)
+    def pay_ok() -> HTMLResponse:
+        return _return_page("Ödemen alındı. Onay birkaç saniye içinde uygulamaya yansır; bu pencereyi kapatabilirsin.")
+
+    @app.get("/odeme/basarisiz", response_class=HTMLResponse)
+    def pay_fail() -> HTMLResponse:
+        return _return_page("Ödeme tamamlanamadı. Kartından para çekilmedi; tekrar deneyebilirsin.")
 
     # ---------------- canlı ders ----------------
     live_host = os.environ.get("TYMM_LIVE_HOST", "meet.jit.si")
