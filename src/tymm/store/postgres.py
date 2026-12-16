@@ -18,6 +18,7 @@ from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from ..diagnostic import DiagnosticSession, from_json, mastery_writes, to_json
 from ..feynman.session import (
     FeynmanSession,
     Turn,
@@ -31,7 +32,16 @@ from ..learner import srs
 from ..learner.notify import Notification
 from ..model import Item
 from ..pipeline import ContentRecord, Signature, TransitionError
-from .base import AttemptOutcome, ConsentRequired, ErrorEntry, InvalidChoice, Learner, Mastery, NotFound
+from .base import (
+    AttemptOutcome,
+    Conflict,
+    ConsentRequired,
+    ErrorEntry,
+    InvalidChoice,
+    Learner,
+    Mastery,
+    NotFound,
+)
 from .serde import content_hash, item_from_json, item_to_json, report_from_json, report_to_json
 
 T = TypeVar("T")
@@ -427,4 +437,92 @@ class PostgresStore:
             if m.p != before:
                 self._upsert_mastery(conn, learner, node, m)
                 self._audit(conn, "feynman_bonus", "feynman_session", su, {"p": before}, {"p": m.p})
+            return out
+
+    # ---------------- tanılama ----------------
+    _DIAG_COLS = ("SELECT id, learner_id, status, started_at, active_ms, completed_at, state "
+                  "FROM diagnostic_session ")
+
+    @staticmethod
+    def _diag(r: tuple[Any, ...]) -> DiagnosticSession:
+        return from_json(str(r[0]), str(r[1]), r[2], r[3], int(r[4]), r[5], r[6])
+
+    def create_diagnostic(self, lid: str, make: Callable[[str, int], DiagnosticSession]) -> DiagnosticSession:
+        with self._tx() as conn:
+            sid, status = self._lock_learner(conn, lid)
+            if status != "aktif":
+                raise ConsentRequired(lid)
+            grade = conn.execute("SELECT grade FROM learner_profile WHERE account_id = %s", (sid,)).fetchone()
+            assert grade is not None
+            did = uuid.uuid4()
+            d = make(str(did), int(grade[0]))
+            try:
+                with conn.transaction():
+                    conn.execute("INSERT INTO diagnostic_session(id, tenant_id, learner_id, status, state, active_ms, "
+                                 "started_at, completed_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                                 (did, self._tenant, sid, d.status, Jsonb(to_json(d)), d.active_ms, d.started_at,
+                                  d.completed_at))
+            except psycopg.errors.UniqueViolation as exc:
+                raise Conflict("açık tanılama var") from exc
+            return d
+
+    def get_diagnostic(self, lid: str, did: str) -> DiagnosticSession | None:
+        lu, du = _uuid(lid), _uuid(did)
+        if lu is None or du is None:
+            return None
+        with self._tx() as conn:
+            r = conn.execute(self._DIAG_COLS + "WHERE id = %s AND learner_id = %s", (du, lu)).fetchone()
+            return self._diag(r) if r else None
+
+    def open_diagnostic(self, lid: str) -> DiagnosticSession | None:
+        lu = _uuid(lid)
+        if lu is None:
+            return None
+        with self._tx() as conn:
+            r = conn.execute(self._DIAG_COLS + "WHERE learner_id = %s AND status <> 'tamamlandi'", (lu,)).fetchone()
+            return self._diag(r) if r else None
+
+    def mutate_diagnostic(self, lid: str, did: str, fn: Callable[[DiagnosticSession], T]) -> T:
+        du = _uuid(did)
+        with self._tx() as conn:
+            learner, status = self._lock_learner(conn, lid)
+            r = None if du is None else conn.execute(
+                self._DIAG_COLS + "WHERE id = %s AND learner_id = %s FOR UPDATE", (du, learner)).fetchone()
+            if r is None:
+                raise NotFound(did)
+            if status != "aktif":
+                raise ConsentRequired(lid)
+            d = self._diag(r)
+            n_answers, was_done = len(d.answers), d.status == "tamamlandi"
+            out = fn(d)
+            for a in d.answers[n_answers:]:
+                row = conn.execute(
+                    f"SELECT v.id, o.id, o.misconception_id FROM item i {_LATEST} "
+                    "JOIN item_option o ON o.item_version_id = v.id AND o.position = %s WHERE i.content_key = %s",
+                    (a.chosen_index, a.item_id)).fetchone()
+                if row is None:
+                    raise NotFound(a.item_id)
+                try:
+                    with conn.transaction():
+                        aid = conn.execute(
+                            "INSERT INTO attempt(tenant_id, learner_id, item_version_id, context, chosen_option_id, "
+                            "correct, duration_ms, at) VALUES (%s,%s,%s,'tani',%s,%s,%s,%s) RETURNING id",
+                            (self._tenant, learner, row[0], row[1], a.correct, a.duration_ms, a.at)).fetchone()
+                except psycopg.errors.RaiseException as exc:
+                    raise ConsentRequired(exc.diag.message_primary or str(exc)) from exc
+                assert aid is not None
+                if row[2] is not None:
+                    conn.execute("INSERT INTO error_notebook_entry(tenant_id, learner_id, attempt_id, reason, "
+                                 "misconception_id) VALUES (%s,%s,%s,'yanilgi',%s)",
+                                 (self._tenant, learner, aid[0], row[2]))
+            if not was_done and d.status == "tamamlandi":
+                for code, p in mastery_writes(d).items():
+                    node = self._node_uuid[code]
+                    m = self._lock_mastery(conn, learner, node)
+                    m.p, m.last = p, d.completed_at
+                    self._upsert_mastery(conn, learner, node, m)
+                self._audit(conn, "tanilama_tamamlandi", "diagnostic_session", du, None,
+                            {"olculen": len(mastery_writes(d)), "madde": len(d.answers)})
+            conn.execute("UPDATE diagnostic_session SET status = %s, state = %s, active_ms = %s, completed_at = %s "
+                         "WHERE id = %s", (d.status, Jsonb(to_json(d)), d.active_ms, d.completed_at, du))
             return out

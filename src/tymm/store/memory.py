@@ -8,12 +8,22 @@ from collections.abc import Callable
 from datetime import date, datetime
 from typing import TypeVar
 
+from ..diagnostic import DiagnosticSession, mastery_writes
 from ..feynman.session import FeynmanSession, Turn
 from ..graph import CurriculumGraph
 from ..learner.notify import Notification
 from ..model import Item
 from ..pipeline import ContentRecord
-from .base import AttemptOutcome, ConsentRequired, ErrorEntry, InvalidChoice, Learner, Mastery, NotFound
+from .base import (
+    AttemptOutcome,
+    Conflict,
+    ConsentRequired,
+    ErrorEntry,
+    InvalidChoice,
+    Learner,
+    Mastery,
+    NotFound,
+)
 
 T = TypeVar("T")
 
@@ -26,6 +36,7 @@ class InMemoryStore:
         self._learners: dict[str, Learner] = {}
         self._sent: dict[tuple[str, date], int] = {}
         self._feynman: dict[str, FeynmanSession] = {}
+        self._diag: dict[str, DiagnosticSession] = {}
 
     @property
     def graph(self) -> CurriculumGraph:
@@ -151,4 +162,50 @@ class InMemoryStore:
             self._feynman[sid] = work
             if m.p != before:
                 l.mastery[s.node_id] = m
+            return out
+
+    def create_diagnostic(self, lid: str, make: Callable[[str, int], DiagnosticSession]) -> DiagnosticSession:
+        with self._lock:
+            l = self._learners.get(lid)
+            if l is None:
+                raise NotFound(lid)
+            if not l.active:
+                raise ConsentRequired(lid)
+            if any(d.learner_id == lid and d.status != "tamamlandi" for d in self._diag.values()):
+                raise Conflict("açık tanılama var")
+            d = make(str(uuid.uuid4()), l.grade)
+            self._diag[d.id] = d
+            return copy.deepcopy(d)
+
+    def get_diagnostic(self, lid: str, did: str) -> DiagnosticSession | None:
+        with self._lock:
+            d = self._diag.get(did)
+            return copy.deepcopy(d) if d and d.learner_id == lid else None
+
+    def open_diagnostic(self, lid: str) -> DiagnosticSession | None:
+        with self._lock:
+            d = next((d for d in self._diag.values() if d.learner_id == lid and d.status != "tamamlandi"), None)
+            return copy.deepcopy(d) if d else None
+
+    def mutate_diagnostic(self, lid: str, did: str, fn: Callable[[DiagnosticSession], T]) -> T:
+        with self._lock:
+            l = self._learners.get(lid)
+            d = self._diag.get(did)
+            if l is None or d is None or d.learner_id != lid:
+                raise NotFound(did)
+            if not l.active:
+                raise ConsentRequired(lid)
+            work = copy.deepcopy(d)
+            n_answers, was_done = len(work.answers), work.status == "tamamlandi"
+            out = fn(work)
+            for a in work.answers[n_answers:]:
+                l.last_activity = a.at
+                if a.misconception:
+                    l.errors.append(ErrorEntry(a.item_id, a.node_id, a.misconception))
+            if not was_done and work.status == "tamamlandi":
+                for node, p in mastery_writes(work).items():
+                    m = l.mastery.get(node, Mastery())
+                    m.p, m.last = p, work.completed_at
+                    l.mastery[node] = m
+            self._diag[did] = work
             return out

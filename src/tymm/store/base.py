@@ -17,6 +17,7 @@ from ..model import Item
 from ..pipeline import ContentRecord
 
 if TYPE_CHECKING:
+    from ..diagnostic import DiagnosticSession
     from ..feynman.session import FeynmanSession
 
 T = TypeVar("T")
@@ -28,6 +29,10 @@ class NotFound(LookupError):
 
 class InvalidChoice(ValueError):
     pass
+
+
+class Conflict(RuntimeError):
+    """Benzersizlik çakışması (örn. öğrencinin zaten açık bir tanılaması var)."""
 
 
 class ConsentRequired(PermissionError):
@@ -132,4 +137,18 @@ class Store(Protocol):
 
     def mutate_feynman(self, lid: str, sid: str, fn: Callable[[FeynmanSession, Mastery], T]) -> T:
         """Öğrenciyi ve oturumu kilitler; fn oturumu ve o düğümün ustalığını değiştirebilir, ikisi tek işlemde yazılır."""
+        ...
+
+    # Tanılama
+    def create_diagnostic(self, lid: str, make: Callable[[str, int], DiagnosticSession]) -> DiagnosticSession:
+        """make(oturum_id, sınıf) oturumu kurar. Açık oturum varsa Conflict; NotFound, ConsentRequired atar."""
+        ...
+
+    def get_diagnostic(self, lid: str, did: str) -> DiagnosticSession | None: ...
+
+    def open_diagnostic(self, lid: str) -> DiagnosticSession | None: ...
+
+    def mutate_diagnostic(self, lid: str, did: str, fn: Callable[[DiagnosticSession], T]) -> T:
+        """Kilitler, fn'yi uygular, durumu yazar. Yeni cevaplar attempt (context='tani') ve yanılgılı olanlar hata
+        defteri olarak eklenir; oturum bu çağrıda tamamlandıysa ölçülen ÖÇ'lerin ustalığı yazılır."""
         ...

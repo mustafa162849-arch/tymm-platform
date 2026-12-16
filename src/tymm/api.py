@@ -16,13 +16,15 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from . import diagnostic as dx
 from .author import AuthorError, ItemAuthor, author_from_env, build_request, generate_with_author
 from .feynman import RUBRICS, FeynmanEvaluator, FeynmanSession, RuleEvaluator, SessionClosed, opening, respond
-from .graph import remediation_plan
+from .graph import GraphError, remediation_plan
 from .learner import bkt, notify, planner, srs
+from .model import Item
 from .pipeline import STATES, ContentRecord, GenerationFailed, Signature, TransitionError, generate
 from .seed import seed_graph, seed_rules
-from .store import ConsentRequired, InMemoryStore, InvalidChoice, Learner, Mastery, NotFound, Store
+from .store import Conflict, ConsentRequired, InMemoryStore, InvalidChoice, Learner, Mastery, NotFound, Store
 
 MASTERY_THRESHOLD = 0.8
 FEYNMAN_REFRESH_DAYS = 30
@@ -64,6 +66,12 @@ class FeynmanStartIn(BaseModel):
 
 class FeynmanTurnIn(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
+    duration_ms: int = Field(ge=0, le=3_600_000)
+
+
+class DiagnosticAnswerIn(BaseModel):
+    item_id: str = Field(min_length=1, max_length=200)
+    chosen_index: int = Field(ge=0, le=9)
     duration_ms: int = Field(ge=0, le=3_600_000)
 
 
@@ -343,6 +351,99 @@ def create_app(
                  "anlatim": " ".join(t.text for t in s.turns if t.role == "ogrenci"),
                  "tarih": s.completed_at.isoformat() if s.completed_at else None}
                 for s in db.list_feynman(lid) if s.assessment and s.assessment.passed and s.status == "tamamlandi"]
+
+    def _question(item: Item | None) -> dict[str, object] | None:
+        return None if item is None else {"item_id": item.id, "stem": item.stem,
+                                          "options": [o.text for o in item.options]}
+
+    def _diag_out(d: dx.DiagnosticSession, nxt: Item | None) -> dict[str, object]:
+        out: dict[str, object] = {"id": d.id, "durum": d.status, "madde_sayisi": len(d.answers),
+                                  "aktif_sure_ms": d.active_ms, "soru": _question(nxt)}
+        if d.status == "tamamlandi":
+            mastery = {n: st.p for n, st in d.nodes.items()}
+            out["sonuc"] = [{"dugum": n, "ad": graph.nodes[n].name, "durum": st.status, "etiket": dx.LABEL[st.status],
+                             "p": round(st.p, 4), "madde": st.n, "neden": st.reason}
+                            for n, st in sorted(d.nodes.items())]
+            out["yanilgi_profili"] = d.misconceptions
+            gaps = [n for n, st in d.nodes.items() if st.status in ("bilmiyor", "kararli_degil")
+                    and graph.nodes[n].grade == d.grade]
+            out["ogrenme_yolu"] = {t: [vars(step) for step in dx.learning_path(graph, mastery, t)]
+                                   for t in sorted(gaps)}
+        return out
+
+    @app.post("/learners/{lid}/diagnostics", status_code=201)
+    def diagnostic_start(lid: str) -> dict[str, object]:
+        active_learner(lid)
+        now = clock()
+        published = db.published_items()
+        def make(did: str, grade: int) -> dx.DiagnosticSession:
+            d = dx.start(did, lid, grade, graph, now)
+            dx.select_next(d, published, now)
+            return d
+        try:
+            d = db.create_diagnostic(lid, make)
+        except Conflict as exc:
+            raise HTTPException(409, "açık bir tanılama var; devam edin veya tamamlayın") from exc
+        except ConsentRequired as exc:
+            raise HTTPException(403, "veli onayı bekleniyor: veri işlenemez") from exc
+        return _diag_out(d, next((i for i in published if i.id == d.pending_item), None))
+
+    @app.get("/learners/{lid}/diagnostics/{did}")
+    def diagnostic_get(lid: str, did: str) -> dict[str, object]:
+        active_learner(lid)
+        d = db.get_diagnostic(lid, did)
+        if d is None:
+            raise HTTPException(404, "tanılama yok")
+        by_id = {i.id: i for i in db.published_items()} if d.pending_item else {}
+        return _diag_out(d, by_id.get(d.pending_item or ""))
+
+    @app.post("/learners/{lid}/diagnostics/{did}/answers")
+    def diagnostic_answer(lid: str, did: str, body: DiagnosticAnswerIn) -> dict[str, object]:
+        active_learner(lid)
+        now = clock()
+        published = db.published_items()
+        by_id = {i.id: i for i in published}
+
+        def apply(d: dx.DiagnosticSession) -> tuple[dx.DiagnosticSession, Item | None]:
+            item = by_id.get(body.item_id)
+            if item is None:
+                raise dx.WrongItem(body.item_id)
+            dx.record(d, graph, item, body.chosen_index, body.duration_ms, now)
+            return d, dx.select_next(d, published, now)
+        try:
+            d, nxt = db.mutate_diagnostic(lid, did, apply)
+        except NotFound as exc:
+            raise HTTPException(404, "tanılama yok") from exc
+        except dx.DiagnosticClosed as exc:
+            raise HTTPException(409, "tanılama tamamlandı") from exc
+        except dx.WrongItem as exc:
+            raise HTTPException(409, "bu soru şu an bekleyen soru değil") from exc
+        except IndexError as exc:
+            raise HTTPException(422, "şık yok") from exc
+        except ConsentRequired as exc:
+            raise HTTPException(403, "veli onayı bekleniyor: veri işlenemez") from exc
+        return _diag_out(d, nxt)
+
+    @app.post("/learners/{lid}/diagnostics/{did}/pause")
+    def diagnostic_pause(lid: str, did: str) -> dict[str, str]:
+        active_learner(lid)
+        try:
+            db.mutate_diagnostic(lid, did, dx.pause)
+        except NotFound as exc:
+            raise HTTPException(404, "tanılama yok") from exc
+        except dx.DiagnosticClosed as exc:
+            raise HTTPException(409, "tanılama tamamlandı") from exc
+        return {"durum": "duraklatildi", "mesaj": "Dinlenmek iyi fikir. Kaldığın yerden devam edebilirsin."}
+
+    @app.get("/learners/{lid}/learning-path")
+    def learning_path(lid: str, target: str = Query(min_length=1, max_length=64)) -> list[dict[str, object]]:
+        l = active_learner(lid)
+        try:
+            steps = dx.learning_path(graph, {n: m.p for n, m in l.mastery.items()}, target,
+                                     threshold=MASTERY_THRESHOLD)
+        except GraphError as exc:
+            raise HTTPException(422, "bilinmeyen hedef") from exc
+        return [vars(s) for s in steps]
 
     @app.get("/learners/{lid}/plan/today")
     def plan_today(lid: str, minutes: int = Query(60, ge=0, le=600)) -> dict[str, object]:
