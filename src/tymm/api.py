@@ -8,12 +8,12 @@ from __future__ import annotations
 import hmac
 import logging
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from . import diagnostic as dx
@@ -22,6 +22,7 @@ from .author import AuthorError, ItemAuthor, author_from_env, build_request, gen
 from .feynman import RUBRICS, FeynmanEvaluator, FeynmanSession, RuleEvaluator, SessionClosed, opening, respond
 from .graph import GraphError, remediation_plan
 from .learner import bkt, notify, planner, srs
+from .misconception import REGISTRY as MISCONCEPTIONS
 from .model import Item
 from .pipeline import STATES, ContentRecord, GenerationFailed, Signature, TransitionError, generate
 from .seed import seed_graph, seed_rules
@@ -45,6 +46,8 @@ from .store import (
 MASTERY_THRESHOLD = 0.8
 FEYNMAN_REFRESH_DAYS = 30
 MAX_CLASS_SIZE = 60
+CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; "
+       "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 log = logging.getLogger("tymm.api")
 
 
@@ -157,6 +160,7 @@ def create_app(
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     editor_key: str | None = None,
     teacher_key: str | None = None,
+    web_dir: str | None = None,
     store: Store | None = None,
     author: ItemAuthor | None = None,
     feynman_evaluator: FeynmanEvaluator | None = None,
@@ -174,7 +178,17 @@ def create_app(
         yield
         db.close()
 
-    app = FastAPI(title="TYMM platform", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="TYMM platform", version="0.3.0", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path.startswith("/app"):
+            resp.headers.setdefault("Content-Security-Policy", CSP)
+            resp.headers.setdefault("X-Frame-Options", "DENY")
+        return resp
     graph = db.graph
     rules = seed_rules()
     key = editor_key if editor_key is not None else os.environ.get("TYMM_EDITOR_KEY", "")
@@ -282,6 +296,11 @@ def create_app(
         except TransitionError as exc:
             raise HTTPException(409, str(exc)) from exc
 
+    @app.get("/curriculum/nodes")
+    def curriculum_nodes() -> list[dict[str, object]]:
+        return [{"id": n, "ad": graph.nodes[n].name, "sinif": graph.nodes[n].grade, "feynman": n in RUBRICS}
+                for n in graph.topological_order(set(graph.nodes))]
+
     # ---------------- öğrenci döngüsü ----------------
     @app.post("/learners", status_code=201)
     def create_learner(body: LearnerIn) -> dict[str, str | bool]:
@@ -347,6 +366,8 @@ def create_app(
                                   "next_review": srs.next_review(now, res.mastery.stability).isoformat()}
         if not res.correct:
             out["misconception"] = res.misconception
+            known = MISCONCEPTIONS.get(res.misconception or "")
+            out["misconception_text"] = known.description if known else None
             learner = get_learner(lid)
             out["remediation"] = remediation_plan(
                 graph, {n: v.p for n, v in learner.mastery.items()}, res.node_id, threshold=MASTERY_THRESHOLD)
@@ -520,6 +541,16 @@ def create_app(
         except dx.DiagnosticClosed as exc:
             raise HTTPException(409, "tanılama tamamlandı") from exc
         return {"durum": "duraklatildi", "mesaj": "Dinlenmek iyi fikir. Kaldığın yerden devam edebilirsin."}
+
+    @app.get("/learners/{lid}/diagnostics-current")
+    def diagnostic_current(lid: str) -> dict[str, object] | None:
+        """Açık (devam eden/duraklatılmış) tanılama; yoksa null. Ön yüz kaldığı yerden sürdürmek için kullanır."""
+        active_learner(lid)
+        d = db.open_diagnostic(lid)
+        if d is None:
+            return None
+        by_id = {i.id: i for i in db.published_items()} if d.pending_item else {}
+        return _diag_out(d, by_id.get(d.pending_item or ""))
 
     @app.get("/learners/{lid}/learning-path")
     def learning_path(lid: str, target: str = Query(min_length=1, max_length=64)) -> list[dict[str, object]]:
@@ -876,6 +907,18 @@ def create_app(
             out.append({**_assignment_out(a), "ilerleme": rows, "tamamlayan": done, "hedef": len(rows)})
         return out
 
+    @app.get("/learners/{lid}/progress")
+    def learner_progress(lid: str) -> list[dict[str, object]]:
+        l = active_learner(lid)
+        now = clock()
+        out: list[dict[str, object]] = []
+        for n in graph.topological_order(set(graph.nodes)):
+            m = l.mastery.get(n)
+            status = panels.mastery_label(m, now)
+            out.append({"dugum": n, "ad": graph.nodes[n].name, "durum": status, "etiket": panels.LABELS[status],
+                        "p": round(m.p, 3) if m else None})
+        return out
+
     @app.get("/learners/{lid}/assignments")
     def learner_assignments(lid: str) -> list[dict[str, object]]:
         l = active_learner(lid)
@@ -886,6 +929,13 @@ def create_app(
         acts = db.activity(l.id, min(a.created_at for a in assigned), now + timedelta(microseconds=1))
         return [{**_assignment_out(a), **panels.assignment_progress(a, acts, now.date())} for a in assigned]
 
+    web = web_dir if web_dir is not None else os.environ.get("TYMM_WEB_DIR", "")
+    if web:
+        from fastapi.staticfiles import StaticFiles
+
+        if not os.path.isfile(os.path.join(web, "index.html")):
+            raise RuntimeError(f"ön yüz derlemesi yok: {web}/index.html (cd web && npm run build)")
+        app.mount("/app", StaticFiles(directory=web, html=True), name="web")
     return app
 
 

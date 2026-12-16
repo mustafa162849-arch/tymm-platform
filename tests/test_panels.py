@@ -300,3 +300,52 @@ def test_pg_classrooms_isolated_and_history_append_only(pg_db):
     finally:
         s1.close()
         s2.close()
+
+
+# ---------------- ön yüz uçları ----------------
+def test_progress_nodes_and_diagnostic_current(env):
+    c, _, store = env
+    iid = publish(c)
+    lid, _ = minor(c)
+    nodes = c.get("/curriculum/nodes").json()
+    assert {"id": "frac_add_diff", "ad": "Paydaları farklı kesirleri toplama", "sinif": 6, "feynman": True} in nodes
+    assert [n["id"] for n in nodes].index("int_ops") < [n["id"] for n in nodes].index("frac_add_diff")  # önkoşul önce
+
+    rows = {r["dugum"]: r for r in c.get(f"/learners/{lid}/progress").json()}
+    assert rows["frac_add_diff"]["durum"] == "baslamadi" and rows["frac_add_diff"]["p"] is None
+    solve(c, lid, iid, idx(store, iid))
+    rows = {r["dugum"]: r for r in c.get(f"/learners/{lid}/progress").json()}
+    assert rows["frac_add_diff"]["durum"] == "kuruluyor" and rows["frac_add_diff"]["etiket"] == "Öğreniyor"
+    text = json.dumps(rows, ensure_ascii=False).casefold()
+    assert not any(w in text for w in panels.FORBIDDEN_WORDS)
+
+    assert c.get(f"/learners/{lid}/diagnostics-current").json() is None          # açık yok: 404 değil null
+    did = c.post(f"/learners/{lid}/diagnostics").json()["id"]
+    assert c.get(f"/learners/{lid}/diagnostics-current").json()["id"] == did
+    pending = c.post("/learners", json={"name": "X", "grade": 6, "birth_year": 2014}).json()["id"]
+    assert c.get(f"/learners/{pending}/progress").status_code == 403                 # veli onayı yok
+    assert c.get(f"/learners/{uuid.uuid4()}/progress").status_code == 404
+
+
+def test_attempt_returns_misconception_text(env):
+    c, _, store = env
+    iid = publish(c)
+    lid, _ = minor(c)
+    r = solve(c, lid, iid, idx(store, iid, correct=False, misconception=True))
+    assert r["misconception"] and r["misconception_text"]
+    assert solve(c, lid, iid, idx(store, iid)).get("misconception_text") is None
+
+
+def test_web_mount_security_headers_and_missing_build(store, tmp_path):
+    with pytest.raises(RuntimeError, match="ön yüz derlemesi yok"):
+        create_app(store=store, web_dir=str(tmp_path))
+    (tmp_path / "index.html").write_text("<!doctype html><title>x</title>")
+    c = TestClient(create_app(store=store, web_dir=str(tmp_path)))
+    r = c.get("/app/")
+    assert r.status_code == 200
+    assert "script-src 'self'" in r.headers["content-security-policy"] and r.headers["x-frame-options"] == "DENY"
+    assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+    api = c.get("/healthz")
+    assert api.headers["x-content-type-options"] == "nosniff" and "content-security-policy" not in api.headers
+    assert c.get("/app/../../etc/passwd").status_code in (404, 400)
+    assert c.get("/app/yok.js").status_code == 404
