@@ -85,3 +85,11 @@ Başlangıçta (`python -m tymm.deploy`) otomatik yüklenir; her açılışta ek
 - **Ders anlatımları:** her kavram için adım adım video senaryosu; arayüzde "Ders" sekmesinde oynatıcı (geri/ileri, sesli anlatım). Aynı JSON `python -m tymm.video build` ile mp4'e de çevrilebilir.
 - **İmza uyarısı:** yayın kapısı insan imzası ister. Bu içerik **sistem tohum hesabı** (`sistem-tohum@tymm.local`) ile imzalanıp yayına alınır; bu gerçek bir uzman onayı değildir ve denetim kaydında açıkça işaretlidir. Alan uzmanı incelemesi gelene kadar yalnızca çalışma amaçlıdır.
 - Kapatmak için `TYMM_SEED_CONTENT=0`.
+## Performans (ölçüm: 2026-12-16)
+
+- Yerel: ~5 ms/istek (TestClient, bellek deposu). Render **free** planda 100 eşzamanlı `/plans` isteği ~20 sn'de bitti (≈5 istek/sn, 0,1 CPU + 15 dk boşta uyuma, soğuk açılış ~50 sn). Hata yok, 429/5xx yok.
+- Gerçek kullanıcı yükü için **Starter** plan (0,5 CPU, uyumaz) ve Starter DB şart; free DB 30 gün sonra silinir.
+
+## Program grafı
+
+Canlı graf 6 düğümlük örnek tohumdur. Resmî TYMM metni (`mufredat.meb.gov.tr`, `tymm.meb.gov.tr`) bu ortamdan okunamadı (ağ erişimi reddedildi). Resmî PDF'ten çıkarılan JSON `curriculum/ORNEK.json` biçiminde hazırlanıp `TYMM_CURRICULUM_FILE` ile yüklenir; kaynak: https://mufredat.meb.gov.tr/Dosyalar/202582516434252-ortaokul%20matematik.pdf
