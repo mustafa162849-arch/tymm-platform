@@ -88,7 +88,11 @@ def bootstrap(admin_dsn: str, state_dir: Path, env: dict[str, str] | None = None
     with psycopg.connect(admin_dsn) as conn:
         known = st.get("tenant_id") and conn.execute("SELECT 1 FROM tenant WHERE id = %s", (st["tenant_id"],)).fetchone()
     if not known:
-        st["tenant_id"] = create_tenant(admin_dsn, src.get("TYMM_TENANT_NAME", "TYMM"))
+        # Kalıcı disk yoksa (ör. Render) state.json yeniden oluşur: aynı adlı kiracıyı yeniden kullan, yetim bırakma.
+        name = src.get("TYMM_TENANT_NAME", "TYMM")
+        with psycopg.connect(admin_dsn) as conn:
+            row = conn.execute("SELECT id FROM tenant WHERE name = %s ORDER BY created_at LIMIT 1", (name,)).fetchone()
+        st["tenant_id"] = str(row[0]) if row else create_tenant(admin_dsn, name)
     _write_state(path, st)
 
     d = {k: v for k, v in conninfo_to_dict(admin_dsn).items() if v is not None}
@@ -113,6 +117,8 @@ def main() -> int:
         return 2
     os.environ.update(bootstrap(admin, Path(os.environ.get("TYMM_STATE_DIR", "/data"))))
     os.environ.setdefault("TYMM_WEB_DIR", "/app/web")
+    if os.environ.get("RENDER_EXTERNAL_URL"):
+        os.environ.setdefault("TYMM_PUBLIC_URL", os.environ["RENDER_EXTERNAL_URL"])
     port = os.environ.get("PORT", "8000")
     os.execvp(sys.executable, [sys.executable, "-m", "uvicorn", "tymm.api:create_app", "--factory", "--host",
                                "0.0.0.0", "--port", port, "--proxy-headers", "--forwarded-allow-ips", "*"])

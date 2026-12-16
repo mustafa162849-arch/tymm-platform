@@ -15,6 +15,10 @@ veritabanı göçleri, program grafı, yetkisiz (RLS'ye tabi) uygulama rolü, ki
 (oturum imza anahtarı, öğretmen davet kodu, editör anahtarı). Hepsi `appdata` biriminde
 `/data/state.json` içinde kalır; yeniden başlatma ve güncelleme aynı değerleri kullanır.
 
+## En kolay yol
+
+Windows: Docker Desktop'i kurup açın, `kur.ps1` dosyasına sağ tık > PowerShell ile çalıştır. Linux/macOS: `sh kur.sh`. Betik `.env` üretir, uygulamayı başlatır ve davet kodunu yazar.
+
 ## HTTPS
 Uygulama düz HTTP sunar. Herkese açık yayında önüne bir TLS sonlandırıcı koyun (Caddy, Nginx, bulut yük
 dengeleyici). En basiti Caddy: `tymm.ornek.com { reverse_proxy localhost:8000 }` (sertifikayı kendisi alır).

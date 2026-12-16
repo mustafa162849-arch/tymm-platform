@@ -61,3 +61,11 @@ def test_bootstrap_env_overrides_and_state_loss_recovers(admin_db, tmp_path):
     (tmp_path / "state.json").write_text("{bozuk")
     with pytest.raises(ValueError):                                  # bozuk durum dosyası sessizce yok sayılmaz
         bootstrap(admin_db, tmp_path, env=_env(admin_db))
+
+
+def test_bootstrap_reuses_tenant_when_state_is_lost(admin_db, tmp_path):
+    from tymm.deploy import bootstrap
+
+    a = bootstrap(admin_db, tmp_path / "a", env=_env(admin_db))
+    b = bootstrap(admin_db, tmp_path / "b", env=_env(admin_db))  # kalıcı disk yok: state.json sıfırlandı
+    assert a["TYMM_TENANT_ID"] == b["TYMM_TENANT_ID"]
