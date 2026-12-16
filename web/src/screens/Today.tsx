@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api, type PlanTask } from "../api";
 import { href } from "../router";
+import { StudentLessons } from "./Live";
 import { ErrorBox, Loading, useAsync } from "../ui";
 
 const KIND: Record<string, { label: string; icon: string }> = {
@@ -32,6 +33,8 @@ export function Today({ lid, names }: { lid: string; names: Record<string, strin
           </select>
         </label>
       </div>
+
+      <StudentLessons lid={lid} />
 
       {pending.length > 0 && (
         <section className="card accent" aria-label="Ödevler">

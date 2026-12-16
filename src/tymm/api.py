@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from . import auth as authn
 from . import diagnostic as dx
-from . import panels
+from . import live, panels
 from .author import AuthorError, ItemAuthor, author_from_env, build_request, generate_with_author
 from .feynman import RUBRICS, FeynmanEvaluator, FeynmanSession, RuleEvaluator, SessionClosed, opening, respond
 from .graph import GraphError, remediation_plan
@@ -42,6 +42,7 @@ from .store import (
     InMemoryStore,
     InvalidChoice,
     Learner,
+    LiveLesson,
     Mastery,
     NotFound,
     SosWorld,
@@ -194,6 +195,12 @@ class AssignmentIn(BaseModel):
     due: date
     n_items: int = Field(default=5, ge=1, le=20)
     learner_ids: list[str] | None = Field(default=None, max_length=MAX_CLASS_SIZE)
+
+
+class LiveLessonIn(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    starts_at: datetime
+    duration_min: int = Field(default=40, ge=10, le=240)
 
 
 def create_app(
@@ -1193,6 +1200,83 @@ def create_app(
             done = sum(1 for r in rows if r["durum"] == "tamamlandi")
             out.append({**_assignment_out(a), "ilerleme": rows, "tamamlayan": done, "hedef": len(rows)})
         return out
+
+    # ---------------- canlı ders ----------------
+    live_host = os.environ.get("TYMM_LIVE_HOST", "meet.jit.si")
+
+    def _lesson_out(x: LiveLesson, now: datetime) -> dict[str, object]:
+        return {"id": x.id, "sinif_id": x.classroom_id, "baslik": x.title, "baslangic": x.starts_at.isoformat(),
+                "sure_dk": x.duration_min, "durum": live.status(now, x.starts_at, x.duration_min, x.cancelled_at is not None)}
+
+    def _lesson_of(c: Classroom, lesson_id: str) -> LiveLesson:
+        x = db.get_live_lesson(lesson_id)
+        if x is None or x.classroom_id != c.id:
+            raise HTTPException(404, "ders yok")
+        return x
+
+    def _open_url(x: LiveLesson, now: datetime) -> str:
+        st = live.status(now, x.starts_at, x.duration_min, x.cancelled_at is not None)
+        if st != "acik":
+            raise HTTPException(409, {"planli": "ders henüz açık değil (10 dk önce açılır)", "bitti": "ders bitti",
+                                      "iptal": "ders iptal edildi"}[st])
+        return live.room_url(live_host, secret, x.id)
+
+    @app.post("/classrooms/{cid}/live-lessons", status_code=201, dependencies=[Depends(require_teacher)])
+    def create_live_lesson(body: LiveLessonIn, c: Classroom = Owned) -> dict[str, object]:
+        now = clock()
+        if body.starts_at.tzinfo is None:
+            raise HTTPException(422, "başlangıç saat dilimi içermeli (ör. 2026-12-20T18:00:00+03:00)")
+        starts = body.starts_at.astimezone(UTC)
+        if starts < now - live.EARLY:
+            raise HTTPException(422, "başlangıç geçmişte olamaz")
+        return _lesson_out(db.create_live_lesson(c.id, body.title.strip(), starts, body.duration_min, now), now)
+
+    @app.get("/classrooms/{cid}/live-lessons", dependencies=[Depends(require_teacher)])
+    def list_live_lessons(c: Classroom = Owned) -> list[dict[str, object]]:
+        now = clock()
+        return [{**_lesson_out(x, now), "katilan": len(db.attendance(x.id)), "hedef": len(c.members)}
+                for x in db.list_live_lessons(c.id)]
+
+    @app.post("/classrooms/{cid}/live-lessons/{lesson_id}/join", dependencies=[Depends(require_teacher)])
+    def teacher_join_lesson(lesson_id: str, c: Classroom = Owned) -> dict[str, str]:
+        return {"url": _open_url(_lesson_of(c, lesson_id), clock())}
+
+    @app.delete("/classrooms/{cid}/live-lessons/{lesson_id}", dependencies=[Depends(require_teacher)])
+    def cancel_live_lesson(lesson_id: str, c: Classroom = Owned) -> dict[str, object]:
+        x = _lesson_of(c, lesson_id)
+        now = clock()
+        return _lesson_out(db.cancel_live_lesson(x.id, now), now)
+
+    @app.get("/classrooms/{cid}/live-lessons/{lesson_id}/attendance", dependencies=[Depends(require_teacher)])
+    def lesson_attendance(lesson_id: str, c: Classroom = Owned) -> dict[str, object]:
+        x = _lesson_of(c, lesson_id)
+        seen = db.attendance(x.id)
+        names = {m.id: m.name for m in _members(c)}
+        return {"ders": _lesson_out(x, clock()),
+                "katildi": [{"ogrenci_id": l, "ad": names.get(l, "?"), "giris": t.isoformat()}
+                            for l, t in sorted(seen.items(), key=lambda kv: kv[1])],
+                "katilmadi": [{"ogrenci_id": l, "ad": n} for l, n in names.items() if l not in seen]}
+
+    @app.get("/learners/{lid}/live-lessons")
+    def learner_live_lessons(lid: str) -> list[dict[str, object]]:
+        l = get_learner(lid)
+        now = clock()
+        out = []
+        for x in db.learner_live_lessons(l.id):
+            o = _lesson_out(x, now)
+            if o["durum"] != "bitti":
+                out.append({**o, "katildi": l.id in db.attendance(x.id)})
+        return out
+
+    @app.post("/learners/{lid}/live-lessons/{lesson_id}/join")
+    def learner_join_lesson(lid: str, lesson_id: str) -> dict[str, str]:
+        l = active_learner(lid)
+        x = db.get_live_lesson(lesson_id)
+        if x is None or lesson_id not in {y.id for y in db.learner_live_lessons(l.id)}:
+            raise HTTPException(404, "ders yok")
+        url = _open_url(x, clock())
+        db.record_attendance(x.id, l.id, clock())
+        return {"url": url}
 
     @app.get("/learners/{lid}/progress")
     def learner_progress(lid: str) -> list[dict[str, object]]:

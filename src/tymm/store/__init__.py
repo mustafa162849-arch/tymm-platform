@@ -9,6 +9,7 @@ from .base import (
     ErrorEntry,
     InvalidChoice,
     Learner,
+    LiveLesson,
     Mastery,
     NotFound,
     SosWorld,
@@ -16,5 +17,21 @@ from .base import (
 )
 from .memory import InMemoryStore
 
-__all__ = ["Activity", "Assignment", "AttemptOutcome", "Classroom", "Conflict", "ConsentRequired", "Credential", "ErrorEntry",
-           "InMemoryStore", "InvalidChoice", "Learner", "Mastery", "NotFound", "SosWorld", "Store"]
+__all__ = [
+    "Activity",
+    "Assignment",
+    "AttemptOutcome",
+    "Classroom",
+    "Conflict",
+    "ConsentRequired",
+    "Credential",
+    "ErrorEntry",
+    "InMemoryStore",
+    "InvalidChoice",
+    "Learner",
+    "LiveLesson",
+    "Mastery",
+    "NotFound",
+    "SosWorld",
+    "Store",
+]
