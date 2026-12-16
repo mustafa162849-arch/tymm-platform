@@ -1,30 +1,44 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Browser, type Page } from "@playwright/test";
 
-// Her test kendi öğrencisini kaydeder: testler bağımsız ve paralel çalışabilir.
-async function register(page: Page, name: string, birthYear = 2014) {
+const PW = "Guvenli-parola-42";
+let seq = 0;
+const uniq = (p: string) => `${p.normalize("NFD").replace(/[^a-z0-9]/gi, "").toLowerCase()}${Date.now().toString(36)}${seq++}@test.com`;
+
+function watch(page: Page) {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
-  page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
-  await page.goto("/app/");
-  await page.getByLabel("Adın").fill(name);
-  await page.getByLabel("Sınıfın").selectOption("6");
-  await page.getByLabel("Doğum yılın").fill(String(birthYear));
-  await page.getByRole("button", { name: "Başla" }).click();
+  page.on("console", (m) => { if (m.type() === "error") errors.push(`${m.text()} ${m.location().url}`); });
   return errors;
 }
 
-async function approve(page: Page) {
-  await expect(page.getByRole("heading", { name: "Velinin onayı gerekiyor" })).toBeVisible();
-  const go = page.getByRole("button", { name: "Onayla ve başla" });
-  await expect(go).toBeDisabled();                         // kutucuk işaretlenmeden onay yok
-  await page.getByLabel("Ben bu öğrencinin velisiyim ve onay veriyorum.").check();
-  await go.click();
-  await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
+// Her test kendi hesabını açar: testler bağımsız ve paralel çalışabilir.
+async function signup(page: Page, role: "Öğrenci" | "Veli" | "Öğretmen", name: string,
+  opts: { email?: string; birthYear?: number; invite?: string } = {}) {
+  const email = opts.email ?? uniq(name.toLowerCase());
+  await page.goto("/app/");
+  await page.getByRole("button", { name: "Hesabın yok mu? Kayıt ol" }).click();
+  await page.getByLabel(role, { exact: true }).check();
+  await page.getByLabel("Adın").fill(name);
+  await page.getByLabel("E-posta").fill(email);
+  await page.getByLabel("Parola").fill(PW);
+  if (role === "Öğrenci") {
+    await page.getByLabel("Sınıfın").selectOption("6");
+    await page.getByLabel("Doğum yılın").fill(String(opts.birthYear ?? 2000));
+  }
+  if (role === "Öğretmen") await page.getByLabel("Davet kodu").fill(opts.invite ?? "e2e-davet");
+  await page.getByRole("button", { name: "Kayıt ol" }).click();
+  return email;
 }
 
-test("kayıt, veli onayı, soru çözme ve ilerleme", async ({ page }) => {
-  const errors = await register(page, "Ada");
-  await approve(page);
+async function newPage(browser: Browser) {
+  const ctx = await browser.newContext({ locale: "tr-TR" });
+  return ctx.newPage();
+}
+
+test("kayıt, soru çözme, ilerleme, oturum korunur, çıkış ve yeniden giriş", async ({ page }) => {
+  const errors = watch(page);
+  const email = await signup(page, "Öğrenci", "Ada");
+  await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
 
   await page.getByRole("link", { name: "Soru" }).click();
   const options = page.getByRole("group", { name: "Şıklar" }).getByRole("button");
@@ -50,11 +64,22 @@ test("kayıt, veli onayı, soru çözme ve ilerleme", async ({ page }) => {
   // yenileme sonrası oturum korunur
   await page.reload();
   await expect(page.getByRole("heading", { name: "İlerlemem" })).toBeVisible();
-  expect(errors).toEqual([]);
+
+  await page.getByRole("button", { name: "Çıkış" }).click();
+  await expect(page.getByRole("heading", { name: "Giriş yap" })).toBeVisible();
+  await page.getByLabel("E-posta").fill(email);
+  await page.getByLabel("Parola").fill("yanlis-parola-99");
+  await page.getByRole("button", { name: "Giriş yap", exact: true }).last().click();
+  await expect(page.getByRole("alert")).toContainText("E-posta veya parola hatalı");
+  await page.getByLabel("Parola").fill(PW);
+  await page.getByRole("button", { name: "Giriş yap", exact: true }).last().click();
+  await expect(page.getByRole("heading", { name: "İlerlemem" })).toBeVisible();      // kaldığı ekrana döner
+  expect(errors.filter((e) => !e.includes("/auth/login"))).toEqual([]);              // yanlış parola 401'i beklenen
 });
 
-test("yetişkin öğrenci onaysız başlar; SOS ipucu ve adım denetimi", async ({ page }) => {
-  const errors = await register(page, "Deniz", 2000);
+test("SOS ipucu ve adım denetimi", async ({ page }) => {
+  const errors = watch(page);
+  await signup(page, "Öğrenci", "Deniz");
   await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
   await page.getByRole("link", { name: "SOS" }).click();
   await page.getByLabel("Soruyu yaz").fill("3x + 5 = 20");
@@ -70,8 +95,9 @@ test("yetişkin öğrenci onaysız başlar; SOS ipucu ve adım denetimi", async 
 });
 
 test("tanılama baştan sona ve sonuç ekranı", async ({ page }) => {
-  const errors = await register(page, "Ece");
-  await approve(page);
+  const errors = watch(page);
+  await signup(page, "Öğrenci", "Ece");
+  await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
   await page.goto("/app/#/tani");
   await page.getByRole("button", { name: "Başlat" }).click();
   const done = page.getByRole("heading", { name: "Tanılama sonucu" });
@@ -87,8 +113,8 @@ test("tanılama baştan sona ve sonuç ekranı", async ({ page }) => {
 });
 
 test("ara verilen tanılama sayfa yenilense de sürer", async ({ page }) => {
-  await register(page, "Fırat");
-  await approve(page);
+  await signup(page, "Öğrenci", "Fırat");
+  await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
   await page.goto("/app/#/tani");
   await page.getByRole("button", { name: "Başlat" }).click();
   await page.getByRole("group", { name: "Şıklar" }).getByRole("button").first().click();
@@ -101,8 +127,8 @@ test("ara verilen tanılama sayfa yenilense de sürer", async ({ page }) => {
 });
 
 test("Feynman: anlatım gönderilir, yazılan metin hata olursa kaybolmaz", async ({ page }) => {
-  await register(page, "Gül");
-  await approve(page);
+  await signup(page, "Öğrenci", "Gül");
+  await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
   await page.goto("/app/#/feynman");
   await page.getByRole("button", { name: "Başla" }).click();
   await expect(page.locator(".chat li")).toHaveCount(1);
@@ -114,4 +140,86 @@ test("Feynman: anlatım gönderilir, yazılan metin hata olursa kaybolmaz", asyn
   await expect(box).toHaveValue("Paydaları eşitlerim, sonra payları toplarım.");
   await page.getByRole("button", { name: "Gönder" }).click();
   await expect(page.locator(".chat li")).toHaveCount(3);
+});
+
+test("18 yaş altı: veli kodla bağlar, öğrenci açılır, veli haftalık raporu görür", async ({ page, browser }) => {
+  const errors = watch(page);
+  await signup(page, "Öğrenci", "Mina", { birthYear: 2014 });
+  await expect(page.getByRole("heading", { name: "Velinin onayı gerekiyor" })).toBeVisible();
+  const code = await page.getByLabel("Veli bağlantı kodu").inputValue();
+  expect(code.length).toBeGreaterThan(30);
+
+  const vp = await newPage(browser);
+  await signup(vp, "Veli", "Zehra");
+  await expect(vp.getByRole("heading", { name: "Çocuğumun haftası" })).toBeVisible();
+  await vp.getByLabel("Çocuğunuzun ekranındaki kod").fill("x".repeat(40));
+  await vp.getByRole("button", { name: "Bağla ve onay ver" }).click();
+  await expect(vp.getByRole("alert")).toContainText("kod geçersiz");
+  await vp.getByLabel("Çocuğunuzun ekranındaki kod").fill(code);
+  await vp.getByRole("button", { name: "Bağla ve onay ver" }).click();
+  await expect(vp.getByLabel("Mina haftalık rapor")).toContainText("çalışma kaydı yok");
+
+  await page.reload();                                       // yoklama beklemeden: oturum yenilenir
+  await expect(page.getByRole("heading", { name: "Bugün" })).toBeVisible();
+  await page.getByRole("link", { name: "Soru" }).click();
+  await page.getByRole("group", { name: "Şıklar" }).getByRole("button").first().click();
+  await expect(page.locator(".feedback")).toBeVisible();
+
+  await vp.reload();
+  await expect(vp.getByLabel("Mina haftalık rapor")).toContainText("Bu hafta 1 gün");
+  await expect(vp.getByLabel("Mina haftalık rapor").getByRole("heading", { name: "Bu hafta ne yapabilirsiniz?" })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("öğretmen: sınıf, kodla katılım, ısı haritası, ödev ve öğrenci tarafı", async ({ page, browser }) => {
+  const tp = page;
+  const errors = watch(tp);
+  await tp.goto("/app/");
+  await tp.getByRole("button", { name: "Hesabın yok mu? Kayıt ol" }).click();
+  await tp.getByLabel("Öğretmen", { exact: true }).check();
+  await tp.getByLabel("Adın").fill("Ayşe");
+  await tp.getByLabel("E-posta").fill(uniq("ayse"));
+  await tp.getByLabel("Parola").fill(PW);
+  await tp.getByLabel("Davet kodu").fill("yanlis");
+  await tp.getByRole("button", { name: "Kayıt ol" }).click();
+  await expect(tp.getByRole("alert")).toContainText("davet kodu");
+  await tp.getByLabel("Davet kodu").fill("e2e-davet");
+  await tp.getByRole("button", { name: "Kayıt ol" }).click();
+
+  await expect(tp.getByRole("heading", { name: "Sınıflarım" })).toBeVisible();
+  await tp.getByLabel("Sınıf adı").fill("6-A");
+  await tp.getByRole("button", { name: "Sınıf oluştur" }).click();
+  await expect(tp.getByRole("heading", { name: "6-A" })).toBeVisible();
+  await tp.getByRole("button", { name: "Sınıf kodunu göster" }).click();
+  const code = await tp.getByLabel("Sınıf kodu").inputValue();
+
+  const sp = await newPage(browser);
+  await signup(sp, "Öğrenci", "Can");
+  await sp.getByRole("link", { name: "İlerleme" }).click();
+  await sp.getByLabel("Öğretmeninin verdiği kod").fill(code);
+  await sp.getByRole("button", { name: "Katıl" }).click();
+  await expect(sp.getByRole("status").filter({ hasText: "6-A sınıfına katıldın" })).toBeVisible();
+
+  await tp.reload();
+  await expect(tp.getByRole("table")).toContainText("Can");
+  await tp.getByLabel("Kazanım").selectOption({ label: "Paydaları farklı kesirleri toplama" });
+  await tp.getByRole("button", { name: "Ödevi gönder" }).click();
+  await expect(tp.getByRole("status").filter({ hasText: "1 öğrenciye gönderildi" })).toBeVisible();
+  await expect(tp.getByText("0/1 öğrenci tamamladı")).toBeVisible();
+
+  await sp.getByRole("link", { name: "Bugün" }).click();
+  await expect(sp.getByRole("heading", { name: "Öğretmeninden 1 ödev" })).toBeVisible();
+  await sp.getByRole("link", { name: "Ödeve başla" }).click();
+  await expect(sp.getByText("Öğretmen ödevi")).toBeVisible();
+  expect(errors.filter((e) => !e.includes("/auth/register"))).toEqual([]);          // yanlış davet 403'ü beklenen
+});
+
+test("oturum yokken korumalı ekranlar giriş ister; geçersiz jeton giriş ekranına döner", async ({ page }) => {
+  await page.goto("/app/");
+  await expect(page.getByRole("heading", { name: "Giriş yap" })).toBeVisible();
+  await page.evaluate(() => localStorage.setItem("tymm.session.v2", JSON.stringify(
+    { token: "gecersiz.jeton", account: { id: "x", rol: "ogrenci", ad: "Hayalet", sinif: 6, aktif: true } })));
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Giriş yap" })).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem("tymm.session.v2"))).toBeNull();
 });

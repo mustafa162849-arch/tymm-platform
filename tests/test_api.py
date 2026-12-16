@@ -19,7 +19,7 @@ class Clock:
 @pytest.fixture()
 def env(store):
     clk = Clock()
-    return TestClient(create_app(clock=clk, editor_key="k3y", store=store)), clk
+    return TestClient(create_app(auth=False, clock=clk, editor_key="k3y", store=store)), clk
 
 
 def publish(c, template="frac_add_diff", seed=1, **kw):
@@ -49,7 +49,7 @@ def test_editor_endpoints_require_key(env):
 
 
 def test_empty_server_key_never_authenticates(store):
-    c = TestClient(create_app(editor_key="", store=store))
+    c = TestClient(create_app(auth=False, editor_key="", store=store))
     assert c.post("/editor/items", json={"template": "frac_add_diff", "seed": 1}, headers={"X-Editor-Key": ""}).status_code == 401
 
 

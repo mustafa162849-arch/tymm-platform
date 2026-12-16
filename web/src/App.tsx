@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
-import { ApiError, api, type NodeInfo } from "./api";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ApiError, api, setToken, setUnauthorizedHandler, type Account, type Login, type NodeInfo } from "./api";
 import { href, useRoute, type Route } from "./router";
+import { Auth } from "./screens/Auth";
 import { Diagnostic } from "./screens/Diagnostic";
 import { Feynman } from "./screens/Feynman";
-import { GuardianGate, Onboarding } from "./screens/Onboarding";
+import { Guardian } from "./screens/Guardian";
+import { GuardianGate } from "./screens/GuardianGate";
 import { Practice } from "./screens/Practice";
 import { Progress } from "./screens/Progress";
 import { Sos } from "./screens/Sos";
+import { Teacher } from "./screens/Teacher";
 import { Today } from "./screens/Today";
-import { clearProfile, loadProfile, saveProfile, type Profile } from "./session";
+import { clearSession, loadSession, saveSession, type Stored } from "./session";
 import { ErrorBox, Loading } from "./ui";
 
 const NAV: { route: Route; label: string; icon: string }[] = [
@@ -18,54 +21,79 @@ const NAV: { route: Route; label: string; icon: string }[] = [
   { route: { name: "ilerleme" }, label: "İlerleme", icon: "📈" },
 ];
 
+function initial(): Stored | null {
+  const s = loadSession();
+  setToken(s?.token ?? null);
+  return s;
+}
+
 export function App() {
-  const [profile, setProfile] = useState<Profile | null>(() => loadProfile());
+  const [session, setSession] = useState<Stored | null>(initial);
   const [nodes, setNodes] = useState<NodeInfo[] | null>(null);
   const [error, setError] = useState<unknown>(null);
   const route = useRoute();
 
+  const logout = useCallback(() => {
+    clearSession();
+    setToken(null);
+    setSession(null);
+  }, []);
   useEffect(() => {
+    setUnauthorizedHandler(logout);          // süresi dolan oturumda giriş ekranına dön
+    return () => setUnauthorizedHandler(null);
+  }, [logout]);
+
+  const load = useCallback(() => {
+    setError(null);
     api.nodes().then(setNodes, setError);
   }, []);
+  useEffect(load, [load]);
 
   const names = useMemo(() => Object.fromEntries((nodes ?? []).map((n) => [n.id, n.ad])), [nodes]);
 
-  function update(p: Profile | null) {
-    if (p) saveProfile(p);
-    else clearProfile();
-    setProfile(p);
-  }
-
-  // Sunucu öğrenciyi tanımıyorsa (veritabanı sıfırlandı vb.) yerel profili temizle.
-  useEffect(() => {
-    if (!profile?.active) return;
-    api.progress(profile.id).catch((e: unknown) => {
-      if (e instanceof ApiError && e.status === 404) update(null);
-      if (e instanceof ApiError && e.status === 403) update({ ...profile, active: false });
+  const setAccount = useCallback((account: Account, token?: string) => {
+    setSession((cur) => {
+      const next = { token: token ?? cur?.token ?? "", account };
+      if (!next.token) return cur;
+      setToken(next.token);
+      saveSession(next);
+      return next;
     });
-    // yalnız profil kimliği değişince
-  }, [profile?.id]);
+  }, []);
+  const onLogin = (l: Login) => setAccount(l.hesap, l.token);
 
-  if (!profile) return <Onboarding onDone={update} />;
-  if (!profile.active) return <GuardianGate profile={profile} onApproved={update} onReset={() => update(null)} />;
-  if (error) return <main><ErrorBox error={error} onRetry={() => { setError(null); api.nodes().then(setNodes, setError); }} /></main>;
+  // Sunucu hesabı artık tanımıyorsa (veritabanı sıfırlandı vb.) yerel oturumu temizle.
+  const sid = session?.account.id;
+  useEffect(() => {
+    if (!sid) return;
+    api.me().then((a) => setAccount(a), (e: unknown) => {
+      if (e instanceof ApiError && e.status === 401) logout();
+    });
+  }, [sid, setAccount, logout]);
+
+  if (!session) return <Auth onDone={onLogin} />;
+  const account = session.account;
+  if (error) return <main><ErrorBox error={error} onRetry={load} /></main>;
   if (!nodes) return <main><Loading /></main>;
+  if (account.rol === "veli") return <Guardian account={account} onLogout={logout} />;
+  if (account.rol === "ogretmen") return <Teacher account={account} nodes={nodes} onLogout={logout} />;
+  if (!account.aktif) return <GuardianGate account={account} onActive={(a) => setAccount(a)} onLogout={logout} />;
 
   let screen;
   switch (route.name) {
-    case "soru": screen = <Practice lid={profile.id} names={names} />; break;
-    case "tani": screen = <Diagnostic lid={profile.id} />; break;
-    case "feynman": screen = <Feynman key={route.node ?? ""} lid={profile.id} node={route.node} nodes={nodes} />; break;
-    case "sos": screen = <Sos lid={profile.id} />; break;
-    case "ilerleme": screen = <Progress lid={profile.id} />; break;
-    default: screen = <Today lid={profile.id} names={names} />;
+    case "soru": screen = <Practice lid={account.id} names={names} />; break;
+    case "tani": screen = <Diagnostic lid={account.id} />; break;
+    case "feynman": screen = <Feynman key={route.node ?? ""} lid={account.id} node={route.node} nodes={nodes} />; break;
+    case "sos": screen = <Sos lid={account.id} />; break;
+    case "ilerleme": screen = <Progress lid={account.id} />; break;
+    default: screen = <Today lid={account.id} names={names} />;
   }
   return (
     <div className="shell">
       <a className="sr-only skip" href="#icerik">İçeriğe atla</a>
       <header className="top">
         <a href={href({ name: "bugun" })} className="brand">TYMM</a>
-        <span className="muted">Merhaba, {profile.name}</span>
+        <span><span className="muted">Merhaba, {account.ad}</span> <button className="link" type="button" onClick={logout}>Çıkış</button></span>
       </header>
       <div id="icerik">{screen}</div>
       <nav className="tabs" aria-label="Ana menü">

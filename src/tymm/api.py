@@ -1,13 +1,15 @@
 """HTTP API: editör hattı (üret, imzala, yayınla) ve öğrenci döngüsü (ustalık, tekrar, plan, bildirim).
 
 Depolama `Store` arayüzüyle soyutlanır: TYMM_DATABASE_URL + TYMM_TENANT_ID verilirse PostgreSQL, yoksa
-bellek içi depo kullanılır. Editör uçları `X-Editor-Key` ile korunur. Öğrenci kimlik doğrulaması Faz 2.
+bellek içi depo kullanılır. Editör uçları `X-Editor-Key` ile korunur; öğrenci/veli/öğretmen uçları hesap oturumuyla (bkz. `authz`).
 """
 from __future__ import annotations
 
 import hmac
 import logging
 import os
+import re
+import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -16,6 +18,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
+from . import auth as authn
 from . import diagnostic as dx
 from . import panels
 from .author import AuthorError, ItemAuthor, author_from_env, build_request, generate_with_author
@@ -34,6 +37,7 @@ from .store import (
     Classroom,
     Conflict,
     ConsentRequired,
+    Credential,
     InMemoryStore,
     InvalidChoice,
     Learner,
@@ -139,6 +143,28 @@ class AttemptIn(BaseModel):
     duration_ms: int = Field(ge=0, le=3_600_000)
 
 
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,}$")
+
+
+class RegisterIn(BaseModel):
+    role: Literal["ogrenci", "veli", "ogretmen"]
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=authn.MAX_PASSWORD)
+    name: str = Field(min_length=1, max_length=80)
+    grade: int | None = Field(default=None, ge=1, le=12)
+    birth_year: int | None = Field(default=None, ge=1990, le=2100)
+    invite: str | None = Field(default=None, max_length=200)
+
+
+class LoginIn(BaseModel):
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=authn.MAX_PASSWORD)
+
+
+class CodeIn(BaseModel):
+    code: str = Field(min_length=10, max_length=600)
+
+
 class ClassroomIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     teacher_name: str = Field(min_length=1, max_length=80)
@@ -161,6 +187,9 @@ def create_app(
     editor_key: str | None = None,
     teacher_key: str | None = None,
     web_dir: str | None = None,
+    auth: bool | None = None,
+    auth_secret: bytes | None = None,
+    teacher_invite: str | None = None,
     store: Store | None = None,
     author: ItemAuthor | None = None,
     feynman_evaluator: FeynmanEvaluator | None = None,
@@ -178,7 +207,44 @@ def create_app(
         yield
         db.close()
 
-    app = FastAPI(title="TYMM platform", version="0.3.0", lifespan=lifespan)
+    auth_on = auth if auth is not None else os.environ.get("TYMM_AUTH", "required") != "off"
+    secret = auth_secret or os.environ.get("TYMM_AUTH_SECRET", "").encode() or secrets.token_bytes(32)
+    if auth_on and not auth_secret and not os.environ.get("TYMM_AUTH_SECRET"):
+        log.warning("TYMM_AUTH_SECRET yok: oturumlar bu süreçle sınırlı (yeniden başlatınca herkes çıkış yapar)")
+    signer = authn.Signer(secret, lambda: clock().timestamp())
+    limiter = authn.LoginLimiter(lambda: clock().timestamp())
+    invite = teacher_invite if teacher_invite is not None else os.environ.get("TYMM_TEACHER_INVITE", "")
+    own_key_prefixes = ("/editor", "/tutors", "/sos/")          # kendi anahtarlarıyla korunur
+    public = ("/healthz", "/auth/login", "/auth/register", "/curriculum/nodes", "/app", "/docs", "/openapi.json")
+
+    def authz(request: Request) -> None:
+        """Varsayılan ret: yeni eklenen bir uç, burada açıkça kapsanmadıkça kimliksiz erişilemez."""
+        if not auth_on:
+            return
+        path = request.url.path
+        if path in public or path.startswith("/app/") or path.startswith(own_key_prefixes):
+            return
+        h = request.headers.get("authorization", "")
+        if not h.lower().startswith("bearer "):
+            raise HTTPException(401, "giriş gerekli")
+        try:
+            c = signer.verify(h[7:].strip(), "session")
+        except authn.TokenError as exc:
+            raise HTTPException(401, "oturum geçersiz veya süresi dolmuş") from exc
+        request.state.session = c
+        parts = path.strip("/").split("/")
+        head, who = parts[0], (parts[1] if len(parts) > 1 else "")
+        if path == "/auth/me":
+            return
+        if head == "learners" and c.role == "ogrenci" and who == c.sub:
+            return
+        if head == "guardians" and c.role == "veli" and who == c.sub:
+            return
+        if head == "classrooms" and c.role == "ogretmen":
+            return
+        raise HTTPException(403, "bu işlem için yetkin yok")
+
+    app = FastAPI(title="TYMM platform", version="0.4.0", lifespan=lifespan, dependencies=[Depends(authz)])
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
@@ -200,6 +266,8 @@ def create_app(
     tkey = teacher_key if teacher_key is not None else os.environ.get("TYMM_TEACHER_KEY", "")
 
     def require_teacher(x_teacher_key: str = Header(default="")) -> None:
+        if auth_on:
+            return          # kimlik doğrulamalıyken öğretmen oturumu authz'de denetlenir
         if not tkey or not hmac.compare_digest(x_teacher_key, tkey):
             raise HTTPException(401, "öğretmen anahtarı geçersiz")
 
@@ -214,6 +282,77 @@ def create_app(
         if not l.active:
             raise HTTPException(403, "veli onayı bekleniyor: veri işlenemez")
         return l
+
+    # ---------------- kimlik ----------------
+    def _session(request: Request) -> authn.Claims:
+        c: authn.Claims | None = getattr(request.state, "session", None)
+        if c is None:
+            raise HTTPException(401, "giriş gerekli")
+        return c
+
+    def _account_out(cr: Credential) -> dict[str, object]:
+        if cr.role == "ogrenci":
+            l = db.get_learner(cr.account_id)
+            if l is not None:
+                return {"id": l.id, "rol": "ogrenci", "ad": l.name, "sinif": l.grade, "aktif": l.active}
+        return {"id": cr.account_id, "rol": cr.role, "ad": cr.name}
+
+    def _login_out(cr: Credential) -> dict[str, object]:
+        return {"token": signer.issue(cr.account_id, cr.role, "session", authn.SESSION_TTL),
+                "hesap": _account_out(cr)}
+
+    @app.post("/auth/register", status_code=201)
+    def register(body: RegisterIn) -> dict[str, object]:
+        if not auth_on:
+            raise HTTPException(404, "kimlik doğrulama kapalı")
+        email = body.email.strip().lower()
+        if not EMAIL_RE.match(email):
+            raise HTTPException(422, "e-posta geçersiz")
+        problem = authn.password_problem(body.password)
+        if problem:
+            raise HTTPException(422, problem)
+        now, name = clock(), body.name.strip()
+        pw = authn.hash_password(body.password)
+        try:
+            if body.role == "ogrenci":
+                if body.grade is None or body.birth_year is None:
+                    raise HTTPException(422, "sınıf ve doğum yılı gerekli")
+                age = now.year - body.birth_year
+                if age < 4:
+                    raise HTTPException(422, "geçersiz doğum yılı")
+                l = db.create_learner(name, body.grade, body.birth_year, age >= 18, now,
+                                      email=email, password_hash=pw)
+                cr = Credential(l.id, "ogrenci", name, pw)
+            else:
+                if body.role == "ogretmen" and (not invite or not hmac.compare_digest(body.invite or "", invite)):
+                    raise HTTPException(403, "öğretmen kaydı için geçerli davet kodu gerekli")
+                cr = db.create_staff(body.role, name, email, pw, now)
+        except Conflict as exc:
+            raise HTTPException(409, "bu e-posta zaten kayıtlı") from exc
+        return _login_out(cr)
+
+    @app.post("/auth/login")
+    def login(body: LoginIn, request: Request) -> dict[str, object]:
+        if not auth_on:
+            raise HTTPException(404, "kimlik doğrulama kapalı")
+        email = body.email.strip().lower()
+        lk = f"{email}|{request.client.host if request.client else ''}"
+        if limiter.blocked(lk):
+            raise HTTPException(429, "Çok fazla hatalı deneme. 15 dakika sonra tekrar dene.")
+        cr = db.credentials(email)
+        if not authn.verify_password(body.password, cr.password_hash if cr else None) or cr is None:
+            limiter.fail(lk)
+            raise HTTPException(401, "E-posta veya parola hatalı.")
+        limiter.ok(lk)
+        return _login_out(cr)
+
+    @app.get("/auth/me")
+    def me(request: Request) -> dict[str, object]:
+        c = _session(request)
+        cr = db.account(c.sub)
+        if cr is None:
+            raise HTTPException(401, "hesap yok")
+        return _account_out(cr)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
@@ -304,6 +443,8 @@ def create_app(
     # ---------------- öğrenci döngüsü ----------------
     @app.post("/learners", status_code=201)
     def create_learner(body: LearnerIn) -> dict[str, str | bool]:
+        if auth_on:
+            raise HTTPException(404, "kayıt için /auth/register kullanın")
         now = clock()
         age = now.year - body.birth_year
         if age < 4:
@@ -314,11 +455,32 @@ def create_app(
 
     @app.post("/learners/{lid}/guardian-approval")
     def guardian_approval(lid: str) -> dict[str, str]:
+        if auth_on:
+            raise HTTPException(404, "veli onayı için /guardians/{id}/link kullanın")
         try:
             gid = db.approve_guardian(lid, clock())
         except NotFound as exc:
             raise HTTPException(404, "öğrenci yok") from exc
         return {"status": "aktif", "veli_id": gid}
+
+    @app.get("/learners/{lid}/guardian-code")
+    def guardian_code(lid: str) -> dict[str, object]:
+        """Öğrencinin velisiyle paylaşacağı 7 günlük bağlantı kodu (yalnız öğrencinin kendi oturumuyla)."""
+        get_learner(lid)
+        return {"kod": signer.issue(lid, "ogrenci", "guardian-link", authn.LINK_TTL), "gun": authn.LINK_TTL // 86400}
+
+    @app.post("/guardians/{gid}/link")
+    def guardian_link(gid: str, body: CodeIn) -> dict[str, object]:
+        try:
+            c = signer.verify(body.code.strip(), "guardian-link")
+        except authn.TokenError as exc:
+            raise HTTPException(422, "kod geçersiz veya süresi dolmuş") from exc
+        try:
+            db.approve_guardian(c.sub, clock(), gid)
+        except NotFound as exc:
+            raise HTTPException(404, "öğrenci veya veli yok") from exc
+        l = get_learner(c.sub)
+        return {"ogrenci": {"id": l.id, "ad": l.name, "sinif": l.grade}}
 
     @app.get("/learners/{lid}/next-item")
     def next_item(lid: str) -> dict[str, object]:
@@ -814,11 +976,14 @@ def create_app(
         return _weekly(_child(gid, lid))
 
     # ---------------- öğretmen paneli ----------------
-    def _class(cid: str) -> Classroom:
+    def _class(cid: str, request: Request) -> Classroom:
+        """Sınıfı getirir; kimlik doğrulamalıyken yalnız sahibi görebilir (başkasının sınıfı için 404)."""
         c = db.get_classroom(cid)
-        if c is None:
+        if c is None or (auth_on and c.owner_id != _session(request).sub):
             raise HTTPException(404, "sınıf yok")
         return c
+
+    Owned = Depends(_class)
 
     def _members(c: Classroom) -> list[Learner]:
         return [l for l in (db.get_learner(lid) for lid in c.members) if l is not None]
@@ -832,17 +997,26 @@ def create_app(
                 "sorular": list(a.item_ids), "son_gun": a.due.isoformat(), "neden": a.reason,
                 "olusturuldu": a.created_at.isoformat()}
 
+    @app.get("/classrooms")
+    def list_classrooms(request: Request) -> list[dict[str, object]]:
+        if not auth_on:
+            raise HTTPException(404, "sınıf listesi için kimlik doğrulama gerekir")
+        return [_class_out(c) for c in db.list_classrooms(_session(request).sub)]
+
     @app.post("/classrooms", status_code=201, dependencies=[Depends(require_teacher)])
-    def create_classroom(body: ClassroomIn) -> dict[str, object]:
-        return _class_out(db.create_classroom(body.name, body.teacher_name, body.grade, clock()))
+    def create_classroom(body: ClassroomIn, request: Request) -> dict[str, object]:
+        owner = _session(request).sub if auth_on else None
+        return _class_out(db.create_classroom(body.name, body.teacher_name, body.grade, clock(), owner))
 
     @app.get("/classrooms/{cid}", dependencies=[Depends(require_teacher)])
-    def get_classroom(cid: str) -> dict[str, object]:
-        return _class_out(_class(cid))
+    def get_classroom(c: Classroom = Owned) -> dict[str, object]:
+        return _class_out(c)
 
     @app.post("/classrooms/{cid}/members", dependencies=[Depends(require_teacher)])
-    def add_members(cid: str, body: MembersIn) -> dict[str, object]:
-        c = _class(cid)
+    def add_members(body: MembersIn, c: Classroom = Owned) -> dict[str, object]:
+        if auth_on:
+            raise HTTPException(404, "öğrenciler sınıf koduyla kendileri katılır")
+        cid = c.id
         if len(set(c.members) | set(body.learner_ids)) > MAX_CLASS_SIZE:
             raise HTTPException(422, f"sınıf en fazla {MAX_CLASS_SIZE} öğrenci olabilir")
         try:
@@ -850,9 +1024,14 @@ def create_app(
         except NotFound as exc:
             raise HTTPException(404, f"öğrenci yok: {exc.args[0]}") from exc
 
+    @app.get("/classrooms/{cid}/join-code", dependencies=[Depends(require_teacher)])
+    def join_code(c: Classroom = Owned) -> dict[str, object]:
+        """Öğrencilerin sınıfa katılması için 30 günlük kod; öğretmen sınıfta paylaşır."""
+        return {"kod": signer.issue(c.id, "ogretmen", "class-join", 30 * 86400), "gun": 30}
+
     @app.get("/classrooms/{cid}/heatmap", dependencies=[Depends(require_teacher)])
-    def class_heatmap(cid: str, nodes: str | None = Query(default=None, max_length=2000)) -> dict[str, object]:
-        c = _class(cid)
+    def class_heatmap(c: Classroom = Owned, nodes: str | None = Query(default=None, max_length=2000)
+                      ) -> dict[str, object]:
         cols = [n for n in (nodes or "").split(",") if n] or None
         unknown = [n for n in cols or [] if n not in graph.nodes]
         if unknown:
@@ -860,12 +1039,12 @@ def create_app(
         return panels.heatmap(_members(c), graph, clock(), cols)
 
     @app.get("/classrooms/{cid}/misconceptions", dependencies=[Depends(require_teacher)])
-    def class_misconceptions(cid: str) -> list[dict[str, object]]:
-        return panels.class_misconceptions(_members(_class(cid)))
+    def class_misconceptions(c: Classroom = Owned) -> list[dict[str, object]]:
+        return panels.class_misconceptions(_members(c))
 
     @app.post("/classrooms/{cid}/assignments", status_code=201, dependencies=[Depends(require_teacher)])
-    def create_assignment(cid: str, body: AssignmentIn) -> dict[str, object]:
-        c = _class(cid)
+    def create_assignment(body: AssignmentIn, c: Classroom = Owned) -> dict[str, object]:
+        cid = c.id
         now = clock()
         if body.node_id not in graph.nodes:
             raise HTTPException(404, "düğüm yok")
@@ -888,21 +1067,23 @@ def create_app(
         return {**_assignment_out(a), "ogrenciler": list(a.learner_ids)}
 
     @app.get("/classrooms/{cid}/assignments", dependencies=[Depends(require_teacher)])
-    def list_assignments(cid: str) -> list[dict[str, object]]:
-        _class(cid)
+    def list_assignments(c: Classroom = Owned) -> list[dict[str, object]]:
+        cid = c.id
         now = clock()
         out: list[dict[str, object]] = []
         assigned = db.list_assignments(cid)
         if not assigned:
             return out
         since = min(a.created_at for a in assigned)
+        names = {m.id: m.name for m in _members(c)}
         acts: dict[str, list[Activity]] = {}
         for a in assigned:
             rows = []
             for lid in a.learner_ids:
                 if lid not in acts:
                     acts[lid] = db.activity(lid, since, now + timedelta(microseconds=1))
-                rows.append({"ogrenci_id": lid, **panels.assignment_progress(a, acts[lid], now.date())})
+                rows.append({"ogrenci_id": lid, "ad": names.get(lid, "?"),
+                             **panels.assignment_progress(a, acts[lid], now.date())})
             done = sum(1 for r in rows if r["durum"] == "tamamlandi")
             out.append({**_assignment_out(a), "ilerleme": rows, "tamamlayan": done, "hedef": len(rows)})
         return out
@@ -918,6 +1099,19 @@ def create_app(
             out.append({"dugum": n, "ad": graph.nodes[n].name, "durum": status, "etiket": panels.LABELS[status],
                         "p": round(m.p, 3) if m else None})
         return out
+
+    @app.post("/learners/{lid}/classrooms/join")
+    def join_classroom(lid: str, body: CodeIn) -> dict[str, object]:
+        l = active_learner(lid)
+        try:
+            c = signer.verify(body.code.strip(), "class-join")
+        except authn.TokenError as exc:
+            raise HTTPException(422, "kod geçersiz veya süresi dolmuş") from exc
+        try:
+            room = db.add_members(c.sub, [l.id], clock())
+        except NotFound as exc:
+            raise HTTPException(404, "sınıf yok") from exc
+        return {"sinif": {"id": room.id, "ad": room.name, "ogretmen": room.teacher_name}}
 
     @app.get("/learners/{lid}/assignments")
     def learner_assignments(lid: str) -> list[dict[str, object]]:

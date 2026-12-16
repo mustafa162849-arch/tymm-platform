@@ -75,7 +75,7 @@ class Clock:
 
 @pytest.fixture()
 def c(store):
-    return TestClient(create_app(clock=Clock(), editor_key="k", store=store))
+    return TestClient(create_app(auth=False, clock=Clock(), editor_key="k", store=store))
 
 
 def adult(c):

@@ -32,7 +32,10 @@ TYMM_EDITOR_KEY=<gizli> python -c "import uvicorn; from tymm.api import create_a
 | `TYMM_DATABASE_URL`, `TYMM_TENANT_ID`, `TYMM_DB_POOL_MAX` | PostgreSQL deposu |
 | `TYMM_EDITOR_KEY` | Editör uçları anahtarı (boşsa editör uçları her zaman 401) |
 | `TYMM_WEB_DIR` | Derlenmiş ön yüz klasörü (`web/dist`); verilirse `/app` altında sunulur |
-| `TYMM_TEACHER_KEY` | Sınıf/öğretmen paneli anahtarı, `X-Teacher-Key` (boşsa her zaman 401) |
+| `TYMM_AUTH` | `required` (varsayılan) veya `off` (yalnız geliştirme/eski anahtar modu) |
+| `TYMM_AUTH_SECRET` | Oturum/kod imza anahtarı (≥16 bayt, rastgele). Yoksa süreç başına rastgele üretilir: yeniden başlatınca herkes çıkış yapar |
+| `TYMM_TEACHER_INVITE` | Öğretmen kaydı davet kodu (boşsa öğretmen kaydı kapalı) |
+| `TYMM_TEACHER_KEY` | Yalnız `TYMM_AUTH=off` iken sınıf uçları için `X-Teacher-Key` |
 | `TYMM_AUTHOR` | `mock` (varsayılan, çevrimdışı) veya `anthropic` |
 | `ANTHROPIC_API_KEY`, `TYMM_AUTHOR_MODEL` | `anthropic` yazar için; model varsayılanı `claude-opus-5-5` |
 
@@ -110,23 +113,35 @@ sorular; `learner_ids` ile elle seçim), `GET .../assignments` (öğrenci başı
 React 19 + TypeScript (strict) + Vite; mobil öncelikli, açık/koyu tema, klavye ve ekran okuyucu uyumlu.
 ```bash
 cd web && npm ci && npm run build          # web/dist
-TYMM_WEB_DIR=web/dist python -c "import uvicorn; from tymm.api import create_app; uvicorn.run(create_app())"
+TYMM_WEB_DIR=web/dist TYMM_AUTH_SECRET=$(openssl rand -hex 24) TYMM_TEACHER_INVITE=<kod> python -c "import uvicorn; from tymm.api import create_app; uvicorn.run(create_app())"
 # http://127.0.0.1:8000/app/        geliştirme: npm run dev (API'ye vekil)
 ```
-Ekranlar: kayıt + veli onayı kapısı, Bugün (plan + öğretmen ödevi), soru çözme (geri bildirimde yanılgı adı, 1-6/A-F
+Ekranlar: giriş/kayıt (öğrenci, veli, öğretmen), veli onayı kapısı (kod), veli haftalık raporu, öğretmen paneli (sınıf, ısı haritası, ödev), Bugün (plan + öğretmen ödevi), soru çözme (geri bildirimde yanılgı adı, 1-6/A-F
 tuşları, çift tıklamaya karşı kilit), tanılama (ara ver/sürdür, sayfa yenilense de kaldığı yerden), Bana öğret
 (hata olursa yazılan metin korunur), SOS (ipucu, adım denetimi, öğretmene bağlan, yoklama), İlerleme (konu haritası).
 Güvenlik: `/app` yanıtlarına CSP (`script-src 'self'`, satır içi betik yok), `X-Frame-Options: DENY`,
 `nosniff`. Doğrulama: `npm run typecheck`, `npm test` (vitest), `npm run e2e` (Playwright, telefon + masaüstü,
 bellek içi sunucu `scripts/e2e_server.py`). CI'da ayrı `web` işi.
 
+## Kimlik ve yetki
+`POST /auth/register {role: ogrenci|veli|ogretmen, email, password, name, grade?, birth_year?, invite?}`,
+`POST /auth/login`, `GET /auth/me`. Yanıt `Authorization: Bearer <jeton>` olarak kullanılır (12 saat).
+- Parola scrypt ile saklanır (en az 10 karakter, kolay tahmin edilenler reddedilir); bilinmeyen e-postada da aynı
+  maliyet ödenir, hata mesajı iki durumda aynıdır; e-posta başına 5 hatalı denemeden sonra 15 dk kilit (süreç içi).
+- Rol kuralları tek yerde, **varsayılan ret**: `/learners/{id}` yalnız o öğrenciye, `/guardians/{id}` yalnız o veliye,
+  `/classrooms` yalnız öğretmene. Testte her uç anonim çağrılıp 401 beklenir; yeni uç yetkisiz kalamaz.
+- 18 yaş altı öğrenci veli bağlanana kadar veri işleyemez. Öğrenci `GET /learners/{id}/guardian-code` ile 7 günlük
+  imzalı kodu alır; veli kayıt olup `POST /guardians/{id}/link {code}` ile bağlanır ve onay verir (ikinci veli
+  eklenebilir; onay yöntemi `baglanti_kodu` olarak kayda geçer). Oturum jetonu kod yerine geçmez (amaç alanı).
+- Sınıflar öğretmene aittir: başkasının sınıfı 404. Öğrenci `GET /classrooms/{id}/join-code` kodunu öğretmenden alıp
+  `POST /learners/{id}/classrooms/join` ile kendisi katılır (UUID bilen biri onsuz öğrenci ekleyemez).
+- Editör/nöbetçi öğretmen/SOS metrikleri hâlâ ayrı `X-Editor-Key` ile korunur (personel hesabı yok).
+- `TYMM_AUTH=off`: eski beyan tabanlı uçlar (`POST /learners`, `/guardian-approval`, `X-Teacher-Key`) açılır.
+
 ## Henüz OLMAYANLAR
 - Program grafı ÖRNEK tohumdur (`seed.py`); resmî TYMM metni ve uzman doğrulaması gerekir.
-- Öğrenci/veli/editör kimlik doğrulaması yok (editör anahtarı var). Veli onayı şimdilik beyan
-  (`approval_method='api_beyan'`); imzacı kimliği serbest metin tutamaktır. Faz 2: gerçek kimlik.
+- E-posta doğrulama ve parola sıfırlama yok (e-posta sağlayıcısı gerekir); veli kimliği yalnız bağlantı koduyla
+  bağlanır, resmî veli doğrulaması (e-Devlet vb.) yok. Oturum iptali yok (jeton 12 saat). Editör imzacı kimliği hâlâ serbest metin.
 - Kiracı süreç başına sabittir (`TYMM_TENANT_ID`); istek başına kiracı kimlik doğrulamayla gelecek.
 - Sınır kuralları (`boundary_rule`) hâlâ koddan okunur; tablo dolduruluyor değil.
-- Veli kimliği `veli_id` ile taşınır (tahmin edilemez UUID, ama gerçek oturum değil); Faz 2'de giriş + doğrulanmış
-  veli bağı. Öğretmen tek paylaşılan anahtarla girer, sınıf sahipliği henüz yok.
-- Veli ve öğretmen ekranları (API hazır, arayüzü yok); öğrenci ön yüzünde giriş yok (profil tarayıcıda tutulur).
 - Canlı ders, deneme, ödeme, video, IRT, program diff: sonraki fazlar.

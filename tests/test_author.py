@@ -108,7 +108,7 @@ def test_author_from_env(monkeypatch):
 
 
 def test_api_ai_endpoint_needs_signatures_to_publish():
-    c = TestClient(create_app(editor_key="k", store=InMemoryStore(seed_graph()), author=MockAuthor()))
+    c = TestClient(create_app(auth=False, editor_key="k", store=InMemoryStore(seed_graph()), author=MockAuthor()))
     assert c.post("/editor/items/ai", json={"node_id": "eq_two_step"}).status_code == 401
     r = c.post("/editor/items/ai", json={"node_id": "eq_two_step", "seed": 4}, headers=KEY)
     assert r.status_code == 201 and r.json()["generator"] == "model:mock"
@@ -123,5 +123,5 @@ def test_api_ai_endpoint_maps_provider_failure_to_502():
 
         def draft(self, req):
             raise AuthorError("ağ")
-    c = TestClient(create_app(editor_key="k", store=InMemoryStore(seed_graph()), author=Down()))
+    c = TestClient(create_app(auth=False, editor_key="k", store=InMemoryStore(seed_graph()), author=Down()))
     assert c.post("/editor/items/ai", json={"node_id": "eq_two_step"}, headers=KEY).status_code == 502

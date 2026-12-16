@@ -1,8 +1,40 @@
+import { useState, type FormEvent } from "react";
 import { api } from "../api";
 import { href } from "../router";
 import { ErrorBox, Loading, percent, useAsync } from "../ui";
 
 const ORDER = ["unutma_riski", "kuruluyor", "ustalik", "baslamadi"];
+
+function JoinClass({ lid }: { lid: string }) {
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [joined, setJoined] = useState<string | null>(null);
+  async function join(e: FormEvent) {
+    e.preventDefault();
+    if (busy || !code.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api.joinClass(lid, code.trim());
+      setJoined(`${r.sinif.ad} sınıfına katıldın (${r.sinif.ogretmen}).`);
+      setCode("");
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <form className="card form" onSubmit={join}>
+      <h2>Sınıfa katıl</h2>
+      <label>Öğretmeninin verdiği kod<input value={code} onChange={(e) => setCode(e.target.value)} maxLength={600} /></label>
+      <ErrorBox error={error} />
+      {joined && <p role="status" className="ok-text">{joined}</p>}
+      <button type="submit" disabled={busy || !code.trim()}>Katıl</button>
+    </form>
+  );
+}
 
 export function Progress({ lid }: { lid: string }) {
   const rows = useAsync(() => api.progress(lid), [lid]);
@@ -39,6 +71,7 @@ export function Progress({ lid }: { lid: string }) {
           ))}
         </ul>
       )}
+      <JoinClass lid={lid} />
       <a className="button" href={href({ name: "soru" })}>Soru çöz</a>
     </main>
   );
