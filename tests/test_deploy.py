@@ -21,7 +21,7 @@ def admin_db():
     d["dbname"] = name
     yield make_conninfo(**d)
     with psycopg.connect(ADMIN, autocommit=True) as c:
-        c.execute(f"DROP DATABASE {name} WITH (FORCE)")
+        c.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
         c.execute(f"DROP ROLE IF EXISTS {name}_app")
 
 
@@ -85,3 +85,30 @@ def test_bootstrap_loads_official_curriculum_file(admin_db, tmp_path):
         assert set(s.graph.nodes) == {"x1"}     # yürürlük tarihi daha yeni olan sürüm geçerli
     finally:
         s.close()
+
+
+def test_bootstrap_works_with_restricted_admin_and_state_loss(admin_db, tmp_path):
+    """Yönetilen veritabanı (Render): yönetici süper kullanıcı değil. Disk kaybında yeniden başlatma parolayı yenileyebilmeli."""
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    from tymm.deploy import bootstrap
+
+    d = {k: v for k, v in conninfo_to_dict(admin_db).items() if v is not None}
+    dbname = d["dbname"]
+    adm = f"{dbname}_adm"
+    with psycopg.connect(ADMIN, autocommit=True) as c:
+        c.execute(f"CREATE ROLE {adm} LOGIN CREATEROLE PASSWORD 'adm-pass-1'")
+        c.execute(f"ALTER DATABASE {dbname} OWNER TO {adm}")
+    try:
+        restricted = make_conninfo(**{**d, "user": adm, "password": "adm-pass-1"})
+        env = _env(admin_db)
+        a = bootstrap(restricted, tmp_path / "a", env=env)
+        b = bootstrap(restricted, tmp_path / "b", env=env)       # state.json yok: yeni parola, ALTER ROLE çalışmalı
+        assert a["TYMM_TENANT_ID"] == b["TYMM_TENANT_ID"] and a["TYMM_DATABASE_URL"] != b["TYMM_DATABASE_URL"]
+        with psycopg.connect(b["TYMM_DATABASE_URL"]) as c:       # yeni parola gerçekten geçerli
+            assert c.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        with psycopg.connect(ADMIN, autocommit=True) as c:
+            c.execute(f"DROP DATABASE {dbname} WITH (FORCE)")           # içindeki nesneler yöneticiye ait: önce veritabanı
+            c.execute(f"DROP ROLE {adm}")

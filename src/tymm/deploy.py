@@ -64,9 +64,13 @@ def wait_for_db(dsn: str, seconds: int = 60) -> None:
 def ensure_app_role(admin_dsn: str, password: str, role: str = APP_ROLE) -> None:
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
         exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
-        verb = "ALTER" if exists else "CREATE"
-        conn.execute(sql.SQL(verb + " ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {}").format(
-            sql.Identifier(role), sql.Literal(password)))
+        if exists:
+            # Yalnız parola: yönetilen veritabanlarında (Render vb.) CREATEROLE'lu ama süper kullanıcı olmayan yönetici
+            # NOBYPASSRLS gibi öznitelikleri değiştiremez. Öznitelikler grant_app_role'da doğrulanır (RLS atlayabilen rol reddedilir).
+            conn.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(sql.Identifier(role), sql.Literal(password)))
+        else:
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {}").format(
+                sql.Identifier(role), sql.Literal(password)))
 
 
 def bootstrap(admin_dsn: str, state_dir: Path, env: dict[str, str] | None = None) -> dict[str, str]:
