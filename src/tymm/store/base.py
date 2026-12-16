@@ -82,6 +82,39 @@ class SosWorld:
 
 
 @dataclass(frozen=True)
+class Activity:
+    """Panel hesapları için ham çalışma olayı. Süre ham gelir; üst sınırlamayı panel katmanı uygular."""
+    at: datetime
+    kind: str                 # calisma | tani | feynman | sos
+    node_id: str | None
+    item_id: str | None
+    duration_ms: int
+    correct: bool | None
+
+
+@dataclass
+class Classroom:
+    id: str
+    name: str
+    teacher_name: str
+    grade: int
+    created_at: datetime
+    members: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Assignment:
+    id: str
+    classroom_id: str
+    node_id: str
+    item_ids: tuple[str, ...]
+    learner_ids: tuple[str, ...]
+    due: date
+    reason: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
 class AttemptOutcome:
     node_id: str
     correct: bool
@@ -117,8 +150,42 @@ class Store(Protocol):
 
     def get_learner(self, lid: str) -> Learner | None: ...
 
-    def approve_guardian(self, lid: str, at: datetime) -> None:
-        """NotFound atar."""
+    def approve_guardian(self, lid: str, at: datetime) -> str:
+        """Veli hesabının kimliğini döndürür; zaten onaylıysa mevcut veliyi döndürür. NotFound atar."""
+        ...
+
+    def guardian_children(self, gid: str) -> list[str]:
+        """Velinin onaylı bağlantısı olan öğrenciler."""
+        ...
+
+    # paneller
+    def activity(self, lid: str, since: datetime, until: datetime) -> list[Activity]:
+        """[since, until) aralığındaki çalışma olayları, zamana göre."""
+        ...
+
+    def mastery_at(self, lid: str, at: datetime) -> dict[str, float]:
+        """Her düğüm için `at` anına kadarki son ustalık değeri (geçmiş günlüğünden)."""
+        ...
+
+    def create_classroom(self, name: str, teacher_name: str, grade: int, at: datetime) -> Classroom: ...
+
+    def get_classroom(self, cid: str) -> Classroom | None: ...
+
+    def add_members(self, cid: str, lids: list[str], at: datetime) -> Classroom:
+        """Eşgüçlü. Sınıf ya da öğrencilerden biri yoksa NotFound; hiçbiri eklenmez."""
+        ...
+
+    def create_assignment(self, cid: str, node_id: str, item_ids: list[str], lids: list[str], due: date,
+                          reason: str, at: datetime) -> Assignment:
+        """Sınıf/düğüm yoksa NotFound; öğrenci sınıfta değilse InvalidChoice."""
+        ...
+
+    def list_assignments(self, cid: str) -> list[Assignment]:
+        """Sınıfın ödevleri, yeniden eskiye."""
+        ...
+
+    def learner_assignments(self, lid: str) -> list[Assignment]:
+        """Öğrenciye atanmış ödevler, yeniden eskiye."""
         ...
 
     def record_attempt(self, lid: str, item_id: str, chosen_index: int, duration_ms: int, at: datetime,

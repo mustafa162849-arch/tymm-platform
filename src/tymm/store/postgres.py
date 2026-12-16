@@ -36,7 +36,10 @@ from ..sos.session import SosSession, Tutor
 from ..sos.session import from_json as sos_from_json
 from ..sos.session import to_json as sos_to_json
 from .base import (
+    Activity,
+    Assignment,
     AttemptOutcome,
+    Classroom,
     Conflict,
     ConsentRequired,
     ErrorEntry,
@@ -294,11 +297,13 @@ class PostgresStore:
             l.last_activity = last_row[0] if last_row else None
             return l
 
-    def approve_guardian(self, lid: str, at: datetime) -> None:
+    def approve_guardian(self, lid: str, at: datetime) -> str:
         with self._tx() as conn:
             sid, status = self._lock_learner(conn, lid)
-            if status == "aktif":
-                return
+            link = conn.execute("SELECT guardian_id FROM guardian_link WHERE student_id = %s "
+                                "AND approval_status = 'onayli' ORDER BY approved_at LIMIT 1", (sid,)).fetchone()
+            if link is not None:
+                return str(link[0])
             # Faz 2: veli kimliği doğrulanarak bağlanacak. Şimdilik beyan; yöntem kayda geçer.
             gid = conn.execute("INSERT INTO account(tenant_id, display_name, role) "
                                "VALUES (%s,'veli (beyan, doğrulanmamış)','veli') RETURNING id",
@@ -311,6 +316,17 @@ class PostgresStore:
                          "VALUES (%s,%s,'veri_isleme','v0',true,%s)", (self._tenant, sid, at))
             conn.execute("UPDATE account SET status = 'aktif' WHERE id = %s", (sid,))
             self._audit(conn, "veli_onayi", "account", sid, {"status": status}, {"status": "aktif"})
+            return str(gid[0])
+
+    def guardian_children(self, gid: str) -> list[str]:
+        gu = _uuid(gid)
+        if gu is None:
+            return []
+        with self._tx() as conn:
+            return [str(r[0]) for r in conn.execute(
+                "SELECT l.student_id FROM guardian_link l JOIN account a ON a.id = l.student_id "
+                "WHERE l.guardian_id = %s AND l.approval_status = 'onayli' AND a.status <> 'silindi' "
+                "ORDER BY l.student_id", (gu,))]
 
     def record_attempt(self, lid: str, item_id: str, chosen_index: int, duration_ms: int, at: datetime,
                        update: Callable[[Mastery, bool], None]) -> AttemptOutcome:
@@ -342,7 +358,7 @@ class PostgresStore:
             except psycopg.errors.RaiseException as exc:
                 raise ConsentRequired(exc.diag.message_primary or str(exc)) from exc
             assert aid is not None
-            self._upsert_mastery(conn, sid, node, m)
+            self._upsert_mastery(conn, sid, node, m, "calisma", at)
             mis = None if correct else item.options[chosen_index].misconception
             if not correct:
                 conn.execute("INSERT INTO error_notebook_entry(tenant_id, learner_id, attempt_id, reason, "
@@ -355,7 +371,10 @@ class PostgresStore:
                           "WHERE learner_id = %s AND node_id = %s FOR UPDATE", (sid, node)).fetchone()
         return Mastery(float(ms[0]), float(ms[1]), ms[2]) if ms else Mastery()
 
-    def _upsert_mastery(self, conn: Conn, sid: uuid.UUID, node: uuid.UUID, m: Mastery) -> None:
+    def _upsert_mastery(self, conn: Conn, sid: uuid.UUID, node: uuid.UUID, m: Mastery, source: str,
+                        at: datetime) -> None:
+        conn.execute("INSERT INTO mastery_event(tenant_id, learner_id, node_id, p_after, source, at) "
+                     "VALUES (%s,%s,%s,%s,%s,%s)", (self._tenant, sid, node, m.p, source, at))
         nxt = srs.next_review(m.last, m.stability) if m.last else None
         conn.execute(
             "INSERT INTO mastery_state(tenant_id, learner_id, node_id, p_known, stability_days, last_review, "
@@ -442,7 +461,7 @@ class PostgresStore:
                  a.total if a else None, a.passed if a and s.status == "tamamlandi" else None, s.mastery_bonus,
                  s.active_ms, s.completed_at, Jsonb(s.reasons), su))
             if m.p != before:
-                self._upsert_mastery(conn, learner, node, m)
+                self._upsert_mastery(conn, learner, node, m, "feynman", s.turns[-1].at)
                 self._audit(conn, "feynman_bonus", "feynman_session", su, {"p": before}, {"p": m.p})
             return out
 
@@ -522,12 +541,12 @@ class PostgresStore:
                     conn.execute("INSERT INTO error_notebook_entry(tenant_id, learner_id, attempt_id, reason, "
                                  "misconception_id) VALUES (%s,%s,%s,'yanilgi',%s)",
                                  (self._tenant, learner, aid[0], row[2]))
-            if not was_done and d.status == "tamamlandi":
+            if not was_done and d.status == "tamamlandi" and d.completed_at is not None:
                 for code, p in mastery_writes(d).items():
                     node = self._node_uuid[code]
                     m = self._lock_mastery(conn, learner, node)
                     m.p, m.last = p, d.completed_at
-                    self._upsert_mastery(conn, learner, node, m)
+                    self._upsert_mastery(conn, learner, node, m, "tani", d.completed_at)
                 self._audit(conn, "tanilama_tamamlandi", "diagnostic_session", du, None,
                             {"olculen": len(mastery_writes(d)), "madde": len(d.answers)})
             conn.execute("UPDATE diagnostic_session SET status = %s, state = %s, active_ms = %s, completed_at = %s "
@@ -611,3 +630,125 @@ class PostgresStore:
                     self._audit(conn, "sos_kapandi", "sos_session", k, None,
                                 {"tutor": s.tutor_id, "bekleme_sn": s.wait_seconds, "ipucu": s.hints_used})
             return out
+
+    # ---------------- paneller ----------------
+    def activity(self, lid: str, since: datetime, until: datetime) -> list[Activity]:
+        lu = _uuid(lid)
+        if lu is None:
+            return []
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT a.at, CASE a.context WHEN 'tani' THEN 'tani' ELSE 'calisma' END, n.code, i.content_key, "
+                "a.duration_ms, a.correct FROM attempt a JOIN item_version v ON v.id = a.item_version_id "
+                "JOIN item i ON i.id = v.item_id JOIN curriculum_node n ON n.id = i.node_id "
+                "WHERE a.learner_id = %(l)s AND a.at >= %(s)s AND a.at < %(u)s "
+                "UNION ALL SELECT f.started_at, 'feynman', n.code, NULL, f.active_ms, NULL FROM feynman_session f "
+                "JOIN curriculum_node n ON n.id = f.node_id "
+                "WHERE f.learner_id = %(l)s AND f.started_at >= %(s)s AND f.started_at < %(u)s "
+                "UNION ALL SELECT s.created_at, 'sos', n.code, NULL, "
+                "COALESCE((extract(epoch FROM s.closed_at - s.created_at) * 1000)::int, 0), NULL "
+                "FROM sos_session s LEFT JOIN curriculum_node n ON n.id = s.node_id "
+                "WHERE s.learner_id = %(l)s AND s.created_at >= %(s)s AND s.created_at < %(u)s "
+                "ORDER BY 1", {"l": lu, "s": since, "u": until}).fetchall()
+            return [Activity(r[0], r[1], r[2], r[3], int(r[4]), r[5]) for r in rows]
+
+    def mastery_at(self, lid: str, at: datetime) -> dict[str, float]:
+        lu = _uuid(lid)
+        if lu is None:
+            return {}
+        with self._tx() as conn:
+            return {r[0]: float(r[1]) for r in conn.execute(
+                "SELECT DISTINCT ON (e.node_id) n.code, e.p_after FROM mastery_event e "
+                "JOIN curriculum_node n ON n.id = e.node_id WHERE e.learner_id = %s AND e.at <= %s "
+                "ORDER BY e.node_id, e.at DESC, e.id DESC", (lu, at))}
+
+    def create_classroom(self, name: str, teacher_name: str, grade: int, at: datetime) -> Classroom:
+        with self._tx() as conn:
+            r = conn.execute("INSERT INTO classroom(tenant_id, name, teacher_name, grade, created_at) "
+                             "VALUES (%s,%s,%s,%s,%s) RETURNING id",
+                             (self._tenant, name, teacher_name, grade, at)).fetchone()
+            assert r is not None
+            self._audit(conn, "sinif_olustu", "classroom", r[0], None, {"name": name, "grade": grade})
+            return Classroom(str(r[0]), name, teacher_name, grade, at)
+
+    def _classroom(self, conn: Conn, cu: uuid.UUID, *, lock: bool = False) -> Classroom | None:
+        r = conn.execute("SELECT id, name, teacher_name, grade, created_at FROM classroom WHERE id = %s"
+                         + (" FOR UPDATE" if lock else ""), (cu,)).fetchone()
+        if r is None:
+            return None
+        c = Classroom(str(r[0]), r[1], r[2], r[3], r[4])
+        c.members = [str(m[0]) for m in conn.execute(
+            "SELECT learner_id FROM classroom_member WHERE classroom_id = %s ORDER BY joined_at, learner_id", (cu,))]
+        return c
+
+    def get_classroom(self, cid: str) -> Classroom | None:
+        cu = _uuid(cid)
+        if cu is None:
+            return None
+        with self._tx() as conn:
+            return self._classroom(conn, cu)
+
+    def add_members(self, cid: str, lids: list[str], at: datetime) -> Classroom:
+        cu = _uuid(cid)
+        with self._tx() as conn:
+            if cu is None or self._classroom(conn, cu, lock=True) is None:
+                raise NotFound(cid)
+            for lid in lids:
+                lu = _uuid(lid)
+                ok = None if lu is None else conn.execute(
+                    "SELECT 1 FROM learner_profile p JOIN account a ON a.id = p.account_id "
+                    "WHERE p.account_id = %s AND a.status <> 'silindi'", (lu,)).fetchone()
+                if ok is None:
+                    raise NotFound(lid)    # işlem geri alınır: hiçbiri eklenmez
+                conn.execute("INSERT INTO classroom_member(tenant_id, classroom_id, learner_id, joined_at) "
+                             "VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING", (self._tenant, cu, lu, at))
+            out = self._classroom(conn, cu)
+            assert out is not None
+            return out
+
+    _ASSIGN_COLS = ("SELECT a.id, a.classroom_id, n.code, a.item_keys, a.due, a.reason, a.created_at, "
+                    "ARRAY(SELECT t.learner_id::text FROM assignment_target t WHERE t.assignment_id = a.id "
+                    "ORDER BY t.learner_id) FROM assignment a JOIN curriculum_node n ON n.id = a.node_id ")
+
+    @staticmethod
+    def _assignment(r: tuple[Any, ...]) -> Assignment:
+        return Assignment(str(r[0]), str(r[1]), r[2], tuple(r[3]), tuple(r[7]), r[4], r[5], r[6])
+
+    def create_assignment(self, cid: str, node_id: str, item_ids: list[str], lids: list[str], due: date,
+                          reason: str, at: datetime) -> Assignment:
+        cu, node = _uuid(cid), self._node_uuid.get(node_id)
+        with self._tx() as conn:
+            c = None if cu is None else self._classroom(conn, cu, lock=True)
+            if c is None or node is None:
+                raise NotFound(cid if c is None else node_id)
+            targets = list(dict.fromkeys(lids))
+            outside = [lid for lid in targets if lid not in c.members]
+            if outside:
+                raise InvalidChoice(outside[0])
+            r = conn.execute("INSERT INTO assignment(tenant_id, classroom_id, node_id, item_keys, due, reason, "
+                             "created_at) VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                             (self._tenant, cu, node, item_ids, due, reason, at)).fetchone()
+            assert r is not None
+            for lid in targets:
+                conn.execute("INSERT INTO assignment_target(tenant_id, assignment_id, learner_id) VALUES (%s,%s,%s)",
+                             (self._tenant, r[0], uuid.UUID(lid)))
+            self._audit(conn, "odev_atandi", "assignment", r[0], None,
+                        {"sinif": cid, "dugum": node_id, "ogrenci": len(targets), "soru": len(item_ids)})
+            return Assignment(str(r[0]), str(cu), node_id, tuple(item_ids), tuple(sorted(targets)), due, reason, at)
+
+    def list_assignments(self, cid: str) -> list[Assignment]:
+        cu = _uuid(cid)
+        if cu is None:
+            return []
+        with self._tx() as conn:
+            return [self._assignment(r) for r in conn.execute(
+                self._ASSIGN_COLS + "WHERE a.classroom_id = %s ORDER BY a.created_at DESC, a.id", (cu,))]
+
+    def learner_assignments(self, lid: str) -> list[Assignment]:
+        lu = _uuid(lid)
+        if lu is None:
+            return []
+        with self._tx() as conn:
+            return [self._assignment(r) for r in conn.execute(
+                self._ASSIGN_COLS + "WHERE EXISTS (SELECT 1 FROM assignment_target t WHERE t.assignment_id = a.id "
+                "AND t.learner_id = %s) ORDER BY a.created_at DESC, a.id", (lu,))]

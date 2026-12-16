@@ -31,6 +31,7 @@ TYMM_EDITOR_KEY=<gizli> python -c "import uvicorn; from tymm.api import create_a
 |---|---|
 | `TYMM_DATABASE_URL`, `TYMM_TENANT_ID`, `TYMM_DB_POOL_MAX` | PostgreSQL deposu |
 | `TYMM_EDITOR_KEY` | Editör uçları anahtarı (boşsa editör uçları her zaman 401) |
+| `TYMM_TEACHER_KEY` | Sınıf/öğretmen paneli anahtarı, `X-Teacher-Key` (boşsa her zaman 401) |
 | `TYMM_AUTHOR` | `mock` (varsayılan, çevrimdışı) veya `anthropic` |
 | `ANTHROPIC_API_KEY`, `TYMM_AUTHOR_MODEL` | `anthropic` yazar için; model varsayılanı `claude-opus-5-5` |
 
@@ -88,10 +89,28 @@ verir; `POST .../answers` cevabı alıp sonraki soruyu ya da sonucu döner; `POS
 - Ses/WebRTC odası `RealtimeProvider` arayüzünün arkasında; şu an sahte oda kimliği (`MockRealtime`). Paylaşılan
   tahta şimdilik metin notları. OCR varsayılan kapalı (`NoOcr`).
 
+## Veli ve öğretmen panelleri
+Veli: `POST /learners/{id}/guardian-approval` artık `veli_id` döndürür (eşgüçlü). `GET /guardians/{veli}/children`,
+`GET /guardians/{veli}/children/{öğrenci}/weekly`. Bağlı olmayan öğrenci için 404 (varlık sızdırılmaz).
+- Haftalık rapor: çalışılan gün, **etkin süre** (olay başına üst sınır: soru 5 dk, Feynman 20 dk, SOS 30 dk; ekranı
+  açık bırakmak süreyi şişirmez), geçen haftayla süre farkı, konu konu ustalık etiketi (Henüz başlamadı / Öğreniyor /
+  Ustalaştı / Tekrar zamanı) ve **haftalık ustalık değişimi** (`mastery_event` geçmişinden; yalnız ekleme, uygulama
+  rolü güncelleyemez).
+- Her kart bir eylemle gelir (tekrar, takdir, hata defteri, düzen, verimli saat). Verimli saat en az 8 cevap ve dilim
+  başına 4 cevap yoksa önerilmez. Dil kuralı testli: "yetersiz/başarısız/zayıf" yok, başka çocukla kıyas yok.
+Öğretmen (`X-Teacher-Key`): `POST /classrooms`, `POST /classrooms/{id}/members` (hepsi ya da hiçbiri, eşgüçlü,
+en fazla 60), `GET .../heatmap[?nodes=a,b]` (öğrenci × kazanım; ustalık + unutma riski; satırlar ada göre, başarıya göre
+değil), `GET .../misconceptions` (sınıfta en yaygın 3 açık yanılgı + "yarın 5 dakikalık ısınma" önerisi),
+`POST .../assignments {"node_id","due","n_items"}` (tek tık: o kazanımda ustalığı %80 altındaki öğrencilere yayındaki
+sorular; `learner_ids` ile elle seçim), `GET .../assignments` (öğrenci başına ilerleme: başlamadı/devam/tamamlandı/gecikti).
+Öğrenci: `GET /learners/{id}/assignments`; `next-item` bekleyen ödev sorusunu önce verir (`kaynak: odev`).
+
 ## Henüz OLMAYANLAR
 - Program grafı ÖRNEK tohumdur (`seed.py`); resmî TYMM metni ve uzman doğrulaması gerekir.
 - Öğrenci/veli/editör kimlik doğrulaması yok (editör anahtarı var). Veli onayı şimdilik beyan
   (`approval_method='api_beyan'`); imzacı kimliği serbest metin tutamaktır. Faz 2: gerçek kimlik.
 - Kiracı süreç başına sabittir (`TYMM_TENANT_ID`); istek başına kiracı kimlik doğrulamayla gelecek.
 - Sınır kuralları (`boundary_rule`) hâlâ koddan okunur; tablo dolduruluyor değil.
-- Feynman, SOS, canlı ders, deneme, ödeme, video, paneller, ön yüz, IRT, program diff: sonraki fazlar.
+- Veli kimliği `veli_id` ile taşınır (tahmin edilemez UUID, ama gerçek oturum değil); Faz 2'de giriş + doğrulanmış
+  veli bağı. Öğretmen tek paylaşılan anahtarla girer, sınıf sahipliği henüz yok.
+- Canlı ders, deneme, ödeme, video, ön yüz, IRT, program diff: sonraki fazlar.
