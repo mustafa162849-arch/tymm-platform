@@ -106,7 +106,7 @@ class Clock:
 @pytest.fixture()
 def env(store):
     clk = Clock()
-    return TestClient(create_app(clock=clk, editor_key="k", teacher_key="t", store=store)), clk, store
+    return TestClient(create_app(auth=False, clock=clk, editor_key="k", teacher_key="t", store=store)), clk, store
 
 
 def publish(c, template="frac_add_diff", seed=1):
@@ -184,7 +184,7 @@ def test_teacher_endpoints_require_key(env, store):
     assert c.post("/classrooms", json={"name": "6-A", "teacher_name": "Ayşe", "grade": 6}).status_code == 401
     assert c.post("/classrooms", json={"name": "6-A", "teacher_name": "Ayşe", "grade": 6},
                   headers=EK).status_code == 401                       # editör anahtarı öğretmen değildir
-    closed = TestClient(create_app(editor_key="k", teacher_key="", store=store))
+    closed = TestClient(create_app(auth=False, editor_key="k", teacher_key="", store=store))
     assert closed.post("/classrooms", json={"name": "6-A", "teacher_name": "Ayşe", "grade": 6},
                        headers={"X-Teacher-Key": ""}).status_code == 401
 

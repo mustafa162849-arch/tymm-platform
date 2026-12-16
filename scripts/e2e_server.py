@@ -30,7 +30,8 @@ def publish(c: TestClient, template: str, seed: int) -> None:
 def main() -> None:
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
     web = os.path.join(os.path.dirname(__file__), "..", "web", "dist")
-    app = create_app(editor_key="e2e", teacher_key="e2e", store=InMemoryStore(seed_graph()), web_dir=web)
+    app = create_app(editor_key="e2e", store=InMemoryStore(seed_graph()), web_dir=web, auth=True,
+                     auth_secret=b"e2e-secret-e2e-secret", teacher_invite="e2e-davet")
     c = TestClient(app)
     for template in ("frac_add_diff", "eq_two_step"):
         for seed in range(1, 7):

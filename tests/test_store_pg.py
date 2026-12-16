@@ -27,7 +27,7 @@ def tenant(pg_db):
 
 
 def app(pg_db, tenant):
-    return create_app(clock=lambda: NOW, editor_key="k", store=PostgresStore(pg_db[1], tenant, max_size=8))
+    return create_app(auth=False, clock=lambda: NOW, editor_key="k", store=PostgresStore(pg_db[1], tenant, max_size=8))
 
 
 def publish(c):
@@ -75,7 +75,7 @@ def test_tenants_cannot_see_each_other(pg_db, tenant):
 
 def test_concurrent_attempts_have_no_lost_updates(pg_db, tenant):
     store = PostgresStore(pg_db[1], tenant, max_size=8)
-    c = TestClient(create_app(clock=lambda: NOW, editor_key="k", store=store))
+    c = TestClient(create_app(auth=False, clock=lambda: NOW, editor_key="k", store=store))
     iid = publish(c)
     item = store.get_content(iid)
     assert item is not None
@@ -103,7 +103,7 @@ def test_concurrent_attempts_have_no_lost_updates(pg_db, tenant):
 
 def test_db_trigger_blocks_minor_even_if_status_tampered(pg_db, tenant):
     store = PostgresStore(pg_db[1], tenant, max_size=2)
-    c = TestClient(create_app(clock=lambda: NOW, editor_key="k", store=store))
+    c = TestClient(create_app(auth=False, clock=lambda: NOW, editor_key="k", store=store))
     iid = publish(c)
     lid = c.post("/learners", json={"name": "K", "grade": 6, "birth_year": NOW.year - 12}).json()["id"]
     with psycopg.connect(pg_db[0]) as conn:          # uygulama katmanı atlatılmış gibi: durum elle 'aktif'
@@ -183,7 +183,7 @@ def test_diagnostic_double_submit_records_one_attempt(pg_db, tenant):
     from tymm import diagnostic as dx
 
     store = PostgresStore(pg_db[1], tenant, max_size=8)
-    c = TestClient(create_app(clock=lambda: NOW, editor_key="k", store=store))
+    c = TestClient(create_app(auth=False, clock=lambda: NOW, editor_key="k", store=store))
     iid = publish(c)
     lid = store.create_learner("A", 6, 2000, True, NOW).id
     pub = store.published_items()
@@ -219,7 +219,7 @@ def test_diagnostic_double_submit_records_one_attempt(pg_db, tenant):
 
 def test_sos_concurrent_escalations_one_tutor_one_assignment(pg_db, tenant):
     store = PostgresStore(pg_db[1], tenant, max_size=10)
-    c = TestClient(create_app(clock=lambda: NOW, editor_key="k", store=store))
+    c = TestClient(create_app(auth=False, clock=lambda: NOW, editor_key="k", store=store))
     tid = c.post("/tutors", json={"name": "Hoca"}, headers=KEY).json()["id"]
     c.post(f"/tutors/{tid}/presence", json={"online": True}, headers=KEY)
     pairs = []

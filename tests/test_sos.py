@@ -107,7 +107,7 @@ class Clock:
 @pytest.fixture()
 def env(store):
     clk = Clock()
-    return TestClient(create_app(clock=clk, editor_key="k", store=store, ocr=FixedOcr("2x + 6 = 20"))), clk
+    return TestClient(create_app(auth=False, clock=clk, editor_key="k", store=store, ocr=FixedOcr("2x + 6 = 20"))), clk
 
 
 def learner(c, year=2000):
@@ -175,7 +175,7 @@ def test_sos_ownership_ocr_and_consent(env):
 
 
 def test_ocr_disabled_by_default(store):
-    c = TestClient(create_app(editor_key="k", store=store))
+    c = TestClient(create_app(auth=False, editor_key="k", store=store))
     lid = learner(c)
     r = c.post(f"/learners/{lid}/sos", json={"image_base64": base64.b64encode(b"x").decode()})
     assert r.status_code == 422 and "yazarak" in r.json()["detail"]

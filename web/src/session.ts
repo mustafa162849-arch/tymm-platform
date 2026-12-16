@@ -1,15 +1,19 @@
-// Öğrenci oturumu yerel depoda tutulur (Faz 2'de gerçek giriş gelecek). Bozuk veri sessizce temizlenir.
-export interface Profile { id: string; name: string; grade: number; active: boolean }
+// Oturum yerel depoda tutulur. CSP (script-src 'self') XSS ile jeton çalınmasını zorlaştırır; jeton 12 saat geçerlidir.
+import type { Account } from "./api";
 
-const KEY = "tymm.profile.v1";
+export interface Stored { token: string; account: Account }
 
-export function loadProfile(storage: Storage = localStorage): Profile | null {
+const KEY = "tymm.session.v2";
+const ROLES = ["ogrenci", "veli", "ogretmen"];
+
+export function loadSession(storage: Storage = localStorage): Stored | null {
   try {
     const raw = storage.getItem(KEY);
     if (!raw) return null;
-    const p = JSON.parse(raw) as Partial<Profile>;
-    if (typeof p.id === "string" && typeof p.name === "string" && typeof p.grade === "number" && typeof p.active === "boolean") {
-      return { id: p.id, name: p.name, grade: p.grade, active: p.active };
+    const s = JSON.parse(raw) as Partial<Stored>;
+    const a = s.account;
+    if (typeof s.token === "string" && a && typeof a.id === "string" && typeof a.ad === "string" && ROLES.includes(a.rol)) {
+      return { token: s.token, account: a };
     }
   } catch {
     /* bozuk kayıt: aşağıda temizlenir */
@@ -18,10 +22,10 @@ export function loadProfile(storage: Storage = localStorage): Profile | null {
   return null;
 }
 
-export function saveProfile(p: Profile, storage: Storage = localStorage): void {
-  storage.setItem(KEY, JSON.stringify(p));
+export function saveSession(s: Stored, storage: Storage = localStorage): void {
+  storage.setItem(KEY, JSON.stringify(s));
 }
 
-export function clearProfile(storage: Storage = localStorage): void {
+export function clearSession(storage: Storage = localStorage): void {
   storage.removeItem(KEY);
 }

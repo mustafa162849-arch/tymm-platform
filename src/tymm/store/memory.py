@@ -22,6 +22,7 @@ from .base import (
     Classroom,
     Conflict,
     ConsentRequired,
+    Credential,
     ErrorEntry,
     InvalidChoice,
     Learner,
@@ -44,7 +45,9 @@ class InMemoryStore:
         self._diag: dict[str, DiagnosticSession] = {}
         self._sos: dict[str, SosSession] = {}
         self._tutors: dict[str, Tutor] = {}
-        self._guardian_of: dict[str, str] = {}                       # öğrenci -> veli
+        self._guardians: dict[str, set[str]] = {}                    # öğrenci -> bağlı veliler
+        self._creds: dict[str, Credential] = {}                      # hesap kimliği -> giriş bilgisi
+        self._by_email: dict[str, str] = {}                          # küçük harf e-posta -> hesap
         self._activity: dict[str, list[Activity]] = {}
         self._mastery_log: dict[str, list[tuple[datetime, str, float]]] = {}
         self._classes: dict[str, Classroom] = {}
@@ -90,28 +93,59 @@ class InMemoryStore:
         with self._lock:
             return [copy.deepcopy(r.item) for r in self._contents.values() if r.state == "yayinda"]
 
-    def create_learner(self, name: str, grade: int, birth_year: int, approved: bool, at: datetime) -> Learner:
+    def _register(self, aid: str, role: str, name: str, email: str, pw: str) -> Credential:
+        key = email.lower()
+        if key in self._by_email:
+            raise Conflict("e-posta kullanımda")
+        c = Credential(aid, role, name, pw)
+        self._creds[aid] = c
+        self._by_email[key] = aid
+        return c
+
+    def create_learner(self, name: str, grade: int, birth_year: int, approved: bool, at: datetime, *,
+                       email: str | None = None, password_hash: str | None = None) -> Learner:
         with self._lock:
             l = Learner(str(uuid.uuid4()), name, grade, birth_year, approved)
+            if email is not None and password_hash is not None:
+                self._register(l.id, "ogrenci", name, email, password_hash)
             self._learners[l.id] = l
             return copy.deepcopy(l)
+
+    def create_staff(self, role: str, name: str, email: str, password_hash: str, at: datetime) -> Credential:
+        with self._lock:
+            return self._register(str(uuid.uuid4()), role, name, email, password_hash)
+
+    def credentials(self, email: str) -> Credential | None:
+        with self._lock:
+            aid = self._by_email.get(email.lower())
+            return self._creds.get(aid) if aid else None
+
+    def account(self, aid: str) -> Credential | None:
+        with self._lock:
+            return self._creds.get(aid)
 
     def get_learner(self, lid: str) -> Learner | None:
         with self._lock:
             l = self._learners.get(lid)
             return copy.deepcopy(l) if l else None
 
-    def approve_guardian(self, lid: str, at: datetime) -> str:
+    def approve_guardian(self, lid: str, at: datetime, guardian_id: str | None = None) -> str:
         with self._lock:
             l = self._learners.get(lid)
             if l is None:
                 raise NotFound(lid)
             l.guardian_approved = True
-            return self._guardian_of.setdefault(lid, str(uuid.uuid4()))
+            links = self._guardians.setdefault(lid, set())
+            if guardian_id is None:
+                if not links:
+                    links.add(str(uuid.uuid4()))
+                return min(links)
+            links.add(guardian_id)
+            return guardian_id
 
     def guardian_children(self, gid: str) -> list[str]:
         with self._lock:
-            return sorted(lid for lid, g in self._guardian_of.items() if g == gid)
+            return sorted(lid for lid, g in self._guardians.items() if gid in g)
 
     def record_attempt(self, lid: str, item_id: str, chosen_index: int, duration_ms: int, at: datetime,
                        update: Callable[[Mastery, bool], None]) -> AttemptOutcome:
@@ -295,11 +329,17 @@ class InMemoryStore:
                     out[node] = p
             return out
 
-    def create_classroom(self, name: str, teacher_name: str, grade: int, at: datetime) -> Classroom:
+    def create_classroom(self, name: str, teacher_name: str, grade: int, at: datetime,
+                         owner_id: str | None = None) -> Classroom:
         with self._lock:
-            c = Classroom(str(uuid.uuid4()), name, teacher_name, grade, at)
+            c = Classroom(str(uuid.uuid4()), name, teacher_name, grade, at, owner_id=owner_id)
             self._classes[c.id] = c
             return copy.deepcopy(c)
+
+    def list_classrooms(self, owner_id: str) -> list[Classroom]:
+        with self._lock:
+            return sorted((copy.deepcopy(c) for c in self._classes.values() if c.owner_id == owner_id),
+                          key=lambda c: c.created_at, reverse=True)
 
     def get_classroom(self, cid: str) -> Classroom | None:
         with self._lock:

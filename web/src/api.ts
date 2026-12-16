@@ -13,6 +13,11 @@ export class ApiError extends Error {
 
 const TIMEOUT_MS = 15_000;
 
+let token: string | null = null;
+let onUnauthorized: (() => void) | null = null;
+export function setToken(t: string | null): void { token = t; }
+export function setUnauthorizedHandler(fn: (() => void) | null): void { onUnauthorized = fn; }
+
 function detailOf(body: unknown): string | null {
   if (body && typeof body === "object" && "detail" in body) {
     const d = (body as { detail: unknown }).detail;
@@ -27,7 +32,9 @@ export async function request<T>(method: "GET" | "POST", path: string, body?: un
   const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS);
   let resp: Response;
   try {
-    const init: RequestInit = { method, signal: ctl.signal, headers: { Accept: "application/json" } };
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    const init: RequestInit = { method, signal: ctl.signal, headers };
     if (body !== undefined) {
       init.body = JSON.stringify(body);
       init.headers = { ...init.headers, "Content-Type": "application/json" };
@@ -49,12 +56,36 @@ export async function request<T>(method: "GET" | "POST", path: string, body?: un
     }
   }
   if (!resp.ok) {
+    if (resp.status === 401 && token && !path.startsWith("/auth/login")) onUnauthorized?.();   // oturum bitti
     throw new ApiError(resp.status, detailOf(parsed) ?? `Beklenmeyen hata (${resp.status}).`);
   }
   return parsed as T;
 }
 
 // ---------------- tipler (sunucu yanıtlarıyla birebir) ----------------
+export type Role = "ogrenci" | "veli" | "ogretmen";
+export interface Account { id: string; rol: Role; ad: string; sinif?: number; aktif?: boolean }
+export interface Login { token: string; hesap: Account }
+export interface Child { id: string; ad: string; sinif: number }
+export interface WeeklyCard { tur: string; baslik: string; metin: string; eylem: string }
+export interface Weekly {
+  ogrenci: { id: string; ad: string; sinif: number };
+  ozet: string;
+  calisma: { gun: number; etkin_dk: number; gecen_hafta_dk: number; degisim_dk: number; soru: number; dogru: number };
+  konular: { dugum: string; ad: string; durum: string; etiket: string; p: number | null; haftalik_degisim: number | null }[];
+  verimli_saat: string | null;
+  kartlar: WeeklyCard[];
+}
+export interface Classroom { id: string; ad: string; ogretmen: string; sinif: number; ogrenciler: string[] }
+export interface HeatCol { dugum: string; ad: string; dagilim: Record<string, number>; ortalama_p: number | null }
+export interface HeatRow { ogrenci_id: string; ad: string; hucreler: Record<string, { p: number | null; durum: string }> }
+export interface Heatmap { sutunlar: HeatCol[]; satirlar: HeatRow[] }
+export interface ClassMisconception { yanilgi: string; aciklama: string; dugum: string; ogrenci: number; toplam: number; oneri: string }
+export interface ClassAssignment {
+  id: string; dugum: string; ad: string; son_gun: string; sorular: string[];
+  ilerleme: { ogrenci_id: string; ad: string; cozulen: number; dogru: number; toplam: number; durum: string }[];
+  tamamlayan: number; hedef: number;
+}
 export interface NodeInfo { id: string; ad: string; sinif: number | null; feynman: boolean }
 export interface NewLearner { id: string; status: "aktif" | "beklemede"; veli_onayi_gerekli: boolean }
 export interface Question { item_id: string; stem: string; options: string[]; kaynak?: "odev" | "uyarlanabilir"; odev_id?: string }
@@ -116,11 +147,30 @@ export interface Sos {
 
 const L = (lid: string) => `/learners/${encodeURIComponent(lid)}`;
 
+const C = (cid: string) => `/classrooms/${encodeURIComponent(cid)}`;
+const G = (gid: string) => `/guardians/${encodeURIComponent(gid)}`;
+
 export const api = {
+  register: (b: { role: Role; email: string; password: string; name: string; grade?: number; birth_year?: number; invite?: string }) =>
+    request<Login>("POST", "/auth/register", b),
+  login: (email: string, password: string) => request<Login>("POST", "/auth/login", { email, password }),
+  me: () => request<Account>("GET", "/auth/me"),
+  guardianCode: (lid: string) => request<{ kod: string; gun: number }>("GET", `${L(lid)}/guardian-code`),
+  joinClass: (lid: string, code: string) =>
+    request<{ sinif: { id: string; ad: string; ogretmen: string } }>("POST", `${L(lid)}/classrooms/join`, { code }),
+  children: (gid: string) => request<Child[]>("GET", `${G(gid)}/children`),
+  linkChild: (gid: string, code: string) => request<{ ogrenci: Child }>("POST", `${G(gid)}/link`, { code }),
+  weekly: (gid: string, lid: string) => request<Weekly>("GET", `${G(gid)}/children/${encodeURIComponent(lid)}/weekly`),
+  classes: () => request<Classroom[]>("GET", "/classrooms"),
+  createClass: (name: string, teacher_name: string, grade: number) =>
+    request<Classroom>("POST", "/classrooms", { name, teacher_name, grade }),
+  classJoinCode: (cid: string) => request<{ kod: string; gun: number }>("GET", `${C(cid)}/join-code`),
+  heatmap: (cid: string) => request<Heatmap>("GET", `${C(cid)}/heatmap`),
+  classMisconceptions: (cid: string) => request<ClassMisconception[]>("GET", `${C(cid)}/misconceptions`),
+  classAssignments: (cid: string) => request<ClassAssignment[]>("GET", `${C(cid)}/assignments`),
+  createAssignment: (cid: string, node_id: string, due: string, n_items: number) =>
+    request<{ ogrenciler: string[] }>("POST", `${C(cid)}/assignments`, { node_id, due, n_items }),
   nodes: () => request<NodeInfo[]>("GET", "/curriculum/nodes"),
-  createLearner: (name: string, grade: number, birth_year: number) =>
-    request<NewLearner>("POST", "/learners", { name, grade, birth_year }),
-  approveGuardian: (lid: string) => request<{ status: string; veli_id: string }>("POST", `${L(lid)}/guardian-approval`),
   plan: (lid: string, minutes: number) => request<Plan>("GET", `${L(lid)}/plan/today?minutes=${minutes}`),
   nextItem: (lid: string) => request<Question>("GET", `${L(lid)}/next-item`),
   attempt: (lid: string, item_id: string, chosen_index: number, duration_ms: number) =>

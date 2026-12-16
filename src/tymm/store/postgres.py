@@ -42,6 +42,7 @@ from .base import (
     Classroom,
     Conflict,
     ConsentRequired,
+    Credential,
     ErrorEntry,
     InvalidChoice,
     Learner,
@@ -249,16 +250,57 @@ class PostgresStore:
                 f"SELECT v.payload FROM item i {_LATEST} WHERE i.status = 'yayinda' ORDER BY i.created_at, i.id")]
 
     # ---------------- öğrenci ----------------
-    def create_learner(self, name: str, grade: int, birth_year: int, approved: bool, at: datetime) -> Learner:
+    def create_learner(self, name: str, grade: int, birth_year: int, approved: bool, at: datetime, *,
+                       email: str | None = None, password_hash: str | None = None) -> Learner:
         with self._tx() as conn:
-            row = conn.execute("INSERT INTO account(tenant_id, display_name, birth_year, role, status, created_at) "
-                               "VALUES (%s,%s,%s,'ogrenci',%s,%s) RETURNING id",
-                               (self._tenant, name, birth_year, "aktif" if approved else "beklemede", at)).fetchone()
+            try:
+                with conn.transaction():
+                    row = conn.execute(
+                        "INSERT INTO account(tenant_id, display_name, birth_year, role, status, created_at, email, "
+                        "password_hash) VALUES (%s,%s,%s,'ogrenci',%s,%s,%s,%s) RETURNING id",
+                        (self._tenant, name, birth_year, "aktif" if approved else "beklemede", at,
+                         email.lower() if email else None, password_hash)).fetchone()
+            except psycopg.errors.UniqueViolation as exc:
+                raise Conflict("e-posta kullanımda") from exc
             assert row is not None
             conn.execute("INSERT INTO learner_profile(account_id, tenant_id, grade) VALUES (%s,%s,%s)",
                          (row[0], self._tenant, grade))
             self._audit(conn, "ogrenci_kaydi", "account", row[0], None, {"approved": approved})
             return Learner(str(row[0]), name, grade, birth_year, approved)
+
+    def create_staff(self, role: str, name: str, email: str, password_hash: str, at: datetime) -> Credential:
+        if role not in ("veli", "ogretmen"):
+            raise ValueError(role)
+        with self._tx() as conn:
+            try:
+                with conn.transaction():
+                    r = conn.execute("INSERT INTO account(tenant_id, display_name, role, email, password_hash, "
+                                     "created_at) VALUES (%s,%s,%s,%s,%s,%s) RETURNING id",
+                                     (self._tenant, name, role, email.lower(), password_hash, at)).fetchone()
+            except psycopg.errors.UniqueViolation as exc:
+                raise Conflict("e-posta kullanımda") from exc
+            assert r is not None
+            self._audit(conn, "hesap_olustu", "account", r[0], None, {"role": role})
+            return Credential(str(r[0]), role, name, password_hash)
+
+    @staticmethod
+    def _cred(r: tuple[Any, ...] | None) -> Credential | None:
+        return None if r is None or r[3] is None else Credential(str(r[0]), r[1], r[2], r[3])
+
+    def credentials(self, email: str) -> Credential | None:
+        with self._tx() as conn:
+            return self._cred(conn.execute(
+                "SELECT id, role, display_name, password_hash FROM account WHERE lower(email) = %s "
+                "AND status <> 'silindi' AND role IN ('ogrenci','veli','ogretmen')", (email.lower(),)).fetchone())
+
+    def account(self, aid: str) -> Credential | None:
+        au = _uuid(aid)
+        if au is None:
+            return None
+        with self._tx() as conn:
+            return self._cred(conn.execute(
+                "SELECT id, role, display_name, password_hash FROM account WHERE id = %s AND status <> 'silindi' "
+                "AND role IN ('ogrenci','veli','ogretmen')", (au,)).fetchone())
 
     def _lock_learner(self, conn: Conn, lid: str) -> tuple[uuid.UUID, str]:
         u = _uuid(lid)
@@ -297,26 +339,40 @@ class PostgresStore:
             l.last_activity = last_row[0] if last_row else None
             return l
 
-    def approve_guardian(self, lid: str, at: datetime) -> str:
+    def approve_guardian(self, lid: str, at: datetime, guardian_id: str | None = None) -> str:
         with self._tx() as conn:
             sid, status = self._lock_learner(conn, lid)
-            link = conn.execute("SELECT guardian_id FROM guardian_link WHERE student_id = %s "
-                                "AND approval_status = 'onayli' ORDER BY approved_at LIMIT 1", (sid,)).fetchone()
-            if link is not None:
-                return str(link[0])
-            # Faz 2: veli kimliği doğrulanarak bağlanacak. Şimdilik beyan; yöntem kayda geçer.
-            gid = conn.execute("INSERT INTO account(tenant_id, display_name, role) "
-                               "VALUES (%s,'veli (beyan, doğrulanmamış)','veli') RETURNING id",
-                               (self._tenant,)).fetchone()
-            assert gid is not None
-            conn.execute("INSERT INTO guardian_link(tenant_id, student_id, guardian_id, approval_status, approved_at, "
-                         "approval_method, policy_version) VALUES (%s,%s,%s,'onayli',%s,'api_beyan','v0')",
-                         (self._tenant, sid, gid[0], at))
-            conn.execute("INSERT INTO consent(tenant_id, account_id, kind, policy_version, granted, at) "
-                         "VALUES (%s,%s,'veri_isleme','v0',true,%s)", (self._tenant, sid, at))
-            conn.execute("UPDATE account SET status = 'aktif' WHERE id = %s", (sid,))
-            self._audit(conn, "veli_onayi", "account", sid, {"status": status}, {"status": "aktif"})
-            return str(gid[0])
+            if guardian_id is not None:
+                gu = _uuid(guardian_id)
+                ok = None if gu is None else conn.execute(
+                    "SELECT 1 FROM account WHERE id = %s AND role = 'veli' AND status = 'aktif'", (gu,)).fetchone()
+                if ok is None:
+                    raise NotFound(guardian_id)
+                gid: uuid.UUID = gu  # type: ignore[assignment]
+            else:
+                link = conn.execute("SELECT guardian_id FROM guardian_link WHERE student_id = %s "
+                                    "AND approval_status = 'onayli' ORDER BY approved_at LIMIT 1", (sid,)).fetchone()
+                if link is not None:
+                    return str(link[0])
+                # Hesapsız (kimlik doğrulamasız) mod: veli beyan olarak kaydedilir.
+                g = conn.execute("INSERT INTO account(tenant_id, display_name, role) "
+                                 "VALUES (%s,'veli (beyan, doğrulanmamış)','veli') RETURNING id",
+                                 (self._tenant,)).fetchone()
+                assert g is not None
+                gid = g[0]
+            method = "baglanti_kodu" if guardian_id else "api_beyan"
+            ins = conn.execute("INSERT INTO guardian_link(tenant_id, student_id, guardian_id, approval_status, "
+                               "approved_at, approval_method, policy_version) VALUES (%s,%s,%s,'onayli',%s,%s,'v0') "
+                               "ON CONFLICT (student_id, guardian_id) DO NOTHING RETURNING id",
+                               (self._tenant, sid, gid, at, method)).fetchone()
+            if ins is not None:
+                conn.execute("INSERT INTO consent(tenant_id, account_id, kind, policy_version, granted, at) "
+                             "VALUES (%s,%s,'veri_isleme','v0',true,%s)", (self._tenant, sid, at))
+                self._audit(conn, "veli_onayi", "account", sid, {"status": status},
+                            {"status": "aktif", "yontem": method, "veli": str(gid)})
+            if status != "aktif":
+                conn.execute("UPDATE account SET status = 'aktif' WHERE id = %s", (sid,))
+            return str(gid)
 
     def guardian_children(self, gid: str) -> list[str]:
         gu = _uuid(gid)
@@ -662,24 +718,34 @@ class PostgresStore:
                 "JOIN curriculum_node n ON n.id = e.node_id WHERE e.learner_id = %s AND e.at <= %s "
                 "ORDER BY e.node_id, e.at DESC, e.id DESC", (lu, at))}
 
-    def create_classroom(self, name: str, teacher_name: str, grade: int, at: datetime) -> Classroom:
+    def create_classroom(self, name: str, teacher_name: str, grade: int, at: datetime,
+                         owner_id: str | None = None) -> Classroom:
         with self._tx() as conn:
-            r = conn.execute("INSERT INTO classroom(tenant_id, name, teacher_name, grade, created_at) "
-                             "VALUES (%s,%s,%s,%s,%s) RETURNING id",
-                             (self._tenant, name, teacher_name, grade, at)).fetchone()
+            r = conn.execute("INSERT INTO classroom(tenant_id, name, teacher_name, grade, created_at, owner_id) "
+                             "VALUES (%s,%s,%s,%s,%s,%s) RETURNING id",
+                             (self._tenant, name, teacher_name, grade, at, _uuid(owner_id or ""))).fetchone()
             assert r is not None
             self._audit(conn, "sinif_olustu", "classroom", r[0], None, {"name": name, "grade": grade})
-            return Classroom(str(r[0]), name, teacher_name, grade, at)
+            return Classroom(str(r[0]), name, teacher_name, grade, at, owner_id=owner_id)
 
     def _classroom(self, conn: Conn, cu: uuid.UUID, *, lock: bool = False) -> Classroom | None:
-        r = conn.execute("SELECT id, name, teacher_name, grade, created_at FROM classroom WHERE id = %s"
+        r = conn.execute("SELECT id, name, teacher_name, grade, created_at, owner_id FROM classroom WHERE id = %s"
                          + (" FOR UPDATE" if lock else ""), (cu,)).fetchone()
         if r is None:
             return None
-        c = Classroom(str(r[0]), r[1], r[2], r[3], r[4])
+        c = Classroom(str(r[0]), r[1], r[2], r[3], r[4], owner_id=str(r[5]) if r[5] else None)
         c.members = [str(m[0]) for m in conn.execute(
             "SELECT learner_id FROM classroom_member WHERE classroom_id = %s ORDER BY joined_at, learner_id", (cu,))]
         return c
+
+    def list_classrooms(self, owner_id: str) -> list[Classroom]:
+        ou = _uuid(owner_id)
+        if ou is None:
+            return []
+        with self._tx() as conn:
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM classroom WHERE owner_id = %s ORDER BY created_at DESC, id", (ou,))]
+            return [c for c in (self._classroom(conn, i) for i in ids) if c is not None]
 
     def get_classroom(self, cid: str) -> Classroom | None:
         cu = _uuid(cid)

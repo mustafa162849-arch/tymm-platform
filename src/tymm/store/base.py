@@ -92,6 +92,15 @@ class Activity:
     correct: bool | None
 
 
+@dataclass(frozen=True)
+class Credential:
+    """Giriş bilgisi. password_hash dışarı (API yanıtına) asla çıkmaz."""
+    account_id: str
+    role: str                  # ogrenci | veli | ogretmen
+    name: str
+    password_hash: str
+
+
 @dataclass
 class Classroom:
     id: str
@@ -100,6 +109,7 @@ class Classroom:
     grade: int
     created_at: datetime
     members: list[str] = field(default_factory=list)
+    owner_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -146,12 +156,24 @@ class Store(Protocol):
         ...
 
     # öğrenci
-    def create_learner(self, name: str, grade: int, birth_year: int, approved: bool, at: datetime) -> Learner: ...
+    def create_learner(self, name: str, grade: int, birth_year: int, approved: bool, at: datetime, *,
+                       email: str | None = None, password_hash: str | None = None) -> Learner:
+        """email verilirse küçük harfle tekil olmalı, aksi halde Conflict (hiçbir şey yazılmaz)."""
+        ...
+
+    def create_staff(self, role: str, name: str, email: str, password_hash: str, at: datetime) -> Credential:
+        """role: veli | ogretmen. E-posta kullanılıyorsa Conflict."""
+        ...
+
+    def credentials(self, email: str) -> Credential | None: ...
+
+    def account(self, aid: str) -> Credential | None: ...
 
     def get_learner(self, lid: str) -> Learner | None: ...
 
-    def approve_guardian(self, lid: str, at: datetime) -> str:
-        """Veli hesabının kimliğini döndürür; zaten onaylıysa mevcut veliyi döndürür. NotFound atar."""
+    def approve_guardian(self, lid: str, at: datetime, guardian_id: str | None = None) -> str:
+        """guardian_id verilirse o veli hesabı bağlanır (ikinci veli de eklenebilir); verilmezse beyan kaydı açılır
+        veya mevcut veli döndürülür. Veli kimliğini döndürür. NotFound atar."""
         ...
 
     def guardian_children(self, gid: str) -> list[str]:
@@ -167,9 +189,14 @@ class Store(Protocol):
         """Her düğüm için `at` anına kadarki son ustalık değeri (geçmiş günlüğünden)."""
         ...
 
-    def create_classroom(self, name: str, teacher_name: str, grade: int, at: datetime) -> Classroom: ...
+    def create_classroom(self, name: str, teacher_name: str, grade: int, at: datetime,
+                         owner_id: str | None = None) -> Classroom: ...
 
     def get_classroom(self, cid: str) -> Classroom | None: ...
+
+    def list_classrooms(self, owner_id: str) -> list[Classroom]:
+        """Öğretmenin sınıfları, yeniden eskiye."""
+        ...
 
     def add_members(self, cid: str, lids: list[str], at: datetime) -> Classroom:
         """Eşgüçlü. Sınıf ya da öğrencilerden biri yoksa NotFound; hiçbiri eklenmez."""

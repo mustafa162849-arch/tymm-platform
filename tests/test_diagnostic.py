@@ -114,7 +114,7 @@ def test_json_roundtrip(graph):
 # ---------------- API (bellek + PostgreSQL) ----------------
 @pytest.fixture()
 def c(store):
-    return TestClient(create_app(clock=lambda: NOW, editor_key="k", store=store))
+    return TestClient(create_app(auth=False, clock=lambda: NOW, editor_key="k", store=store))
 
 
 def publish(c, seed):

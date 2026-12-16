@@ -1,10 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, request } from "./api";
+import { ApiError, request, setToken, setUnauthorizedHandler } from "./api";
 
 const reply = (status: number, body: unknown) =>
-  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body === null ? "" : JSON.stringify(body), { status }));
+  vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+    Promise.resolve(new Response(body === null ? "" : JSON.stringify(body), { status })));
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  setToken(null);
+  setUnauthorizedHandler(null);
+});
 
 describe("request", () => {
   it("başarılı yanıtı döndürür", async () => {
@@ -44,5 +49,23 @@ describe("request", () => {
     const init = f.mock.calls[0]?.[1];
     expect(init?.body).toBe('{"a":1}');
     expect((init?.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
+  });
+  it("jeton varsa Authorization başlığı eklenir, yoksa eklenmez", async () => {
+    const f = reply(200, {});
+    await request("GET", "/x");
+    expect((f.mock.calls[0]?.[1]?.headers as Record<string, string>)["Authorization"]).toBeUndefined();
+    setToken("abc");
+    await request("GET", "/x");
+    expect((f.mock.calls[1]?.[1]?.headers as Record<string, string>)["Authorization"]).toBe("Bearer abc");
+  });
+  it("oturumluyken 401 çıkış işleyicisini tetikler; giriş denemesindeki 401 tetiklemez", async () => {
+    const out = vi.fn();
+    setUnauthorizedHandler(out);
+    setToken("abc");
+    reply(401, { detail: "oturum geçersiz" });
+    await expect(request("GET", "/x")).rejects.toMatchObject({ status: 401 });
+    expect(out).toHaveBeenCalledTimes(1);
+    await expect(request("POST", "/auth/login", {})).rejects.toBeInstanceOf(ApiError);
+    expect(out).toHaveBeenCalledTimes(1);
   });
 });
