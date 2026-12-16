@@ -10,7 +10,9 @@ import logging
 import os
 import re
 import secrets
+import threading
 import urllib.parse
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -26,6 +28,8 @@ from . import billing, live, panels
 from . import diagnostic as dx
 from .author import AuthorError, ItemAuthor, author_from_env, build_request, generate_with_author
 from .billing import PaymentError, PayTR, PayTRConfig, Plan
+from .content.seeding import lessons as lesson_catalog
+from .content.seeding import seed_content
 from .feynman import RUBRICS, FeynmanEvaluator, FeynmanSession, RuleEvaluator, SessionClosed, opening, respond
 from .graph import GraphError, remediation_plan
 from .learner import bkt, notify, planner, srs
@@ -235,6 +239,7 @@ def create_app(
     plans: dict[str, Plan] | None = None,
     paywall: bool | None = None,
     register_limit: int | None = None,
+    seed_catalog: bool | None = None,
     public_url: str | None = None,
     store: Store | None = None,
     author: ItemAuthor | None = None,
@@ -250,8 +255,16 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if seed_catalog if seed_catalog is not None else os.environ.get("TYMM_SEED_CONTENT", "") == "1":
+            threading.Thread(target=_seed_catalog, daemon=True, name="icerik-tohumu").start()
         yield
         db.close()
+
+    def _seed_catalog() -> None:
+        try:
+            seed_content(db)
+        except Exception:
+            log.exception("taslak içerik yüklenemedi")
 
     auth_on = auth if auth is not None else os.environ.get("TYMM_AUTH", "required") != "off"
     secret = auth_secret or os.environ.get("TYMM_AUTH_SECRET", "").encode() or secrets.token_bytes(32)
@@ -295,7 +308,7 @@ def create_app(
         request.state.session = c
         parts = path.strip("/").split("/")
         head, who = parts[0], (parts[1] if len(parts) > 1 else "")
-        if head == "auth":
+        if head in ("auth", "lessons"):
             return
         if head == "learners" and c.role == "ogrenci" and who == c.sub:
             return
@@ -629,8 +642,25 @@ def create_app(
 
     @app.get("/curriculum/nodes")
     def curriculum_nodes() -> list[dict[str, object]]:
-        return [{"id": n, "ad": graph.nodes[n].name, "sinif": graph.nodes[n].grade, "feynman": n in RUBRICS}
+        lessons_ = lesson_catalog()
+        return [{"id": n, "ad": graph.nodes[n].name, "sinif": graph.nodes[n].grade, "feynman": n in RUBRICS,
+                 "ders": n in lessons_, "taslak": graph.nodes[n].source_ref.startswith(("TASLAK", "ÖRNEK"))}
                 for n in graph.topological_order(set(graph.nodes))]
+
+    @app.get("/lessons")
+    def list_lessons() -> list[dict[str, object]]:
+        ls = lesson_catalog()
+        return [{"node_id": n, "ad": graph.nodes[n].name, "sinif": graph.nodes[n].grade,
+                 "baslik": ls[n]["title"], "sahne": len(ls[n]["beats"])}
+                for n in graph.topological_order(set(graph.nodes)) if n in ls]
+
+    @app.get("/lessons/{node_id}")
+    def get_lesson(node_id: str) -> dict[str, object]:
+        ls = lesson_catalog()
+        if node_id not in ls or node_id not in graph.nodes:
+            raise HTTPException(404, "bu konu için ders anlatımı yok")
+        return {**ls[node_id], "ad": graph.nodes[node_id].name, "sinif": graph.nodes[node_id].grade,
+                "taslak": graph.nodes[node_id].source_ref.startswith(("TASLAK", "ÖRNEK"))}
 
     # ---------------- öğrenci döngüsü ----------------
     @app.post("/learners", status_code=201)
@@ -693,13 +723,17 @@ def create_app(
                         it = by_id[iid]
                         return {"item_id": it.id, "stem": it.stem, "options": [o.text for o in it.options],
                                 "kaynak": "odev", "odev_id": a.id}
+        now = clock()
         ready = [n for n in graph.topological_order(set(graph.nodes))
                  if l.mastery.get(n, Mastery()).p < MASTERY_THRESHOLD]
-        for node in ready:
-            for item in published:
-                if item.node_id == node:
-                    return {"item_id": item.id, "stem": item.stem, "options": [o.text for o in item.options],
-                            "kaynak": "uyarlanabilir"}
+        grade_ok = [n for n in ready if _in_grade(n, l)]
+        seen = Counter(a.item_id for a in db.activity(l.id, now - timedelta(days=30), now + timedelta(microseconds=1)))
+        for node in (*grade_ok, *[n for n in ready if n not in grade_ok]):
+            cands = [i for i in published if i.node_id == node]
+            if cands:       # en az çözülmüş soru önce: aynı soru art arda gelmez
+                item = min(cands, key=lambda i: seen[i.id])
+                return {"item_id": item.id, "stem": item.stem, "options": [o.text for o in item.options],
+                        "kaynak": "uyarlanabilir"}
         raise HTTPException(404, "yayınlanmış uygun soru yok")
 
     @app.post("/learners/{lid}/attempts")
@@ -740,6 +774,10 @@ def create_app(
     def mastery(lid: str) -> dict[str, float]:
         return {n: round(m.p, 4) for n, m in active_learner(lid).mastery.items()}
 
+    def _in_grade(n: str, l: Learner) -> bool:
+        g = graph.nodes[n].grade
+        return g is None or g <= l.grade
+
     def _tasks(l: Learner, now: datetime) -> tuple[list[planner.Task], list[planner.Task], list[planner.Task]]:
         due = [planner.Task("tekrar", n, 5, f"R<0,85: {n}") for n, m in l.mastery.items()
                if m.last and srs.is_due(now, m.last, m.stability) and m.p >= 0.5]
@@ -751,7 +789,7 @@ def create_app(
             if pm.get(n, 0.0) >= MASTERY_THRESHOLD:
                 continue
             pre_ok = all(pm.get(e.src, 0.0) >= MASTERY_THRESHOLD for e in graph.prerequisites(n, 0.3))
-            if pre_ok:
+            if pre_ok and _in_grade(n, l):
                 new.append(planner.Task("yeni_konu", n, 20, "önkoşulları tamam, sıradaki konu"))
         return due, errs, new
 

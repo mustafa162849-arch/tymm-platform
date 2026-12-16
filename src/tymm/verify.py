@@ -33,8 +33,11 @@ def safe_parse(expr: str) -> sp.Expr:
     # Kaynak tüketimi (DoS) sınırları: tek üs, 2 haneli sabit üs, <= 9 haneli sayılar
     if expr.count("^") > 1 or any(len(t) > 9 for t in re.findall(r"\d+", expr)):
         raise UnsafeExpression(f"üs/sayı sınırı aşıldı: {expr!r}")
-    for m in re.finditer(r"\^\s*(.?\d*)", expr):
-        if not m.group(1).isdigit() or int(m.group(1)) > 12:
+    for m in re.finditer(r"\^\s*(\(\d{1,2}/\d{1,2}\)|.?\d*)", expr):     # sabit üs veya (p/q) kök üssü
+        g = m.group(1)
+        if g.startswith("("):
+            continue
+        if not g.isdigit() or int(g) > 12:
             raise UnsafeExpression(f"üs sabit ve <= 12 olmalı: {expr!r}")
     try:
         return sp.sympify(

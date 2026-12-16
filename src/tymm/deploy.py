@@ -24,6 +24,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from . import curriculum_io
+from .content.program import EFFECTIVE_DATE, SOURCE_DOCUMENT, program_graph
 from .db.bootstrap import create_tenant, load_curriculum
 from .db.migrate import grant_app_role, migrate
 from .seed import seed_graph
@@ -90,6 +91,7 @@ def bootstrap(admin_dsn: str, state_dir: Path, env: dict[str, str] | None = None
     ensure_app_role(admin_dsn, st["app_password"], role)
     grant_app_role(admin_dsn, role)
     load_curriculum(admin_dsn, seed_graph(), source_document="ÖRNEK-SEED", effective_date=date(2026, 1, 1))
+    load_curriculum(admin_dsn, program_graph(), source_document=SOURCE_DOCUMENT, effective_date=EFFECTIVE_DATE)
     cur_file = src.get("TYMM_CURRICULUM_FILE")
     if cur_file:  # resmî program: yürürlük tarihi örnek tohumdan (2026-01-01) sonra olan sürüm kazanır
         doc = curriculum_io.load(cur_file)
@@ -126,6 +128,7 @@ def main() -> int:
         return 2
     os.environ.update(bootstrap(admin, Path(os.environ.get("TYMM_STATE_DIR", "/data"))))
     os.environ.setdefault("TYMM_WEB_DIR", "/app/web")
+    os.environ.setdefault("TYMM_SEED_CONTENT", "1")      # taslak içerik başlangıçta idempotent yüklenir
     if os.environ.get("RENDER_EXTERNAL_URL"):
         os.environ.setdefault("TYMM_PUBLIC_URL", os.environ["RENDER_EXTERNAL_URL"])
     port = os.environ.get("PORT", "8000")

@@ -308,7 +308,8 @@ def test_progress_nodes_and_diagnostic_current(env):
     iid = publish(c)
     lid, _ = minor(c)
     nodes = c.get("/curriculum/nodes").json()
-    assert {"id": "frac_add_diff", "ad": "Paydaları farklı kesirleri toplama", "sinif": 6, "feynman": True} in nodes
+    assert {"id": "frac_add_diff", "ad": "Paydaları farklı kesirleri toplama", "sinif": 6, "feynman": True,
+                    "ders": True, "taslak": True} in nodes
     assert [n["id"] for n in nodes].index("int_ops") < [n["id"] for n in nodes].index("frac_add_diff")  # önkoşul önce
 
     rows = {r["dugum"]: r for r in c.get(f"/learners/{lid}/progress").json()}

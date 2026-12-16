@@ -86,7 +86,10 @@ export interface ClassAssignment {
   ilerleme: { ogrenci_id: string; ad: string; cozulen: number; dogru: number; toplam: number; durum: string }[];
   tamamlayan: number; hedef: number;
 }
-export interface NodeInfo { id: string; ad: string; sinif: number | null; feynman: boolean }
+export interface NodeInfo { id: string; ad: string; sinif: number | null; feynman: boolean; ders: boolean; taslak: boolean }
+export interface VideoSummary { node_id: string; ad: string; sinif: number | null; baslik: string; sahne: number }
+export interface Beat { narration: string; equation?: string | null }
+export interface VideoLesson { node_id: string; title: string; ad: string; sinif: number | null; taslak: boolean; beats: Beat[] }
 export interface NewLearner { id: string; status: "aktif" | "beklemede"; veli_onayi_gerekli: boolean }
 export interface Question { item_id: string; stem: string; options: string[]; kaynak?: "odev" | "uyarlanabilir"; odev_id?: string }
 export interface AttemptResult {
@@ -202,6 +205,8 @@ export const api = {
   checkout: (gid: string, learner_id: string, plan_code: string, phone: string, address: string) =>
     request<{ odeme_adresi: string }>("POST", `${G(gid)}/checkout`, { learner_id, plan_code, phone, address }),
   nodes: () => request<NodeInfo[]>("GET", "/curriculum/nodes"),
+  videos: () => request<VideoSummary[]>("GET", "/lessons"),
+  video: (node: string) => request<VideoLesson>("GET", `/lessons/${encodeURIComponent(node)}`),
   plan: (lid: string, minutes: number) => request<Plan>("GET", `${L(lid)}/plan/today?minutes=${minutes}`),
   nextItem: (lid: string) => request<Question>("GET", `${L(lid)}/next-item`),
   attempt: (lid: string, item_id: string, chosen_index: number, duration_ms: number) =>
