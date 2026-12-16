@@ -4,7 +4,7 @@ import { expect, test, type Browser, type Page } from "@playwright/test";
 
 const PW = "Guvenli-parola-42";
 let seq = 0;
-const uniq = (p: string) => `${p.normalize("NFD").replace(/[^a-z0-9]/gi, "").toLowerCase()}${Date.now().toString(36)}${seq++}@test.com`;
+const uniq = (p: string) => `${p.normalize("NFD").replace(/[^a-z0-9]/gi, "").toLowerCase()}${Date.now().toString(36)}${seq++}${Math.random().toString(36).slice(2, 8)}@test.com`;  // paralel işçiler çakışmasın
 
 function watch(page: Page) {
   const errors: string[] = [];
