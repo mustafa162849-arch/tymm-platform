@@ -8,6 +8,7 @@ from collections.abc import Callable
 from datetime import date, datetime
 from typing import TypeVar
 
+from ..feynman.session import FeynmanSession, Turn
 from ..graph import CurriculumGraph
 from ..learner.notify import Notification
 from ..model import Item
@@ -24,6 +25,7 @@ class InMemoryStore:
         self._contents: dict[str, ContentRecord] = {}
         self._learners: dict[str, Learner] = {}
         self._sent: dict[tuple[str, date], int] = {}
+        self._feynman: dict[str, FeynmanSession] = {}
 
     @property
     def graph(self) -> CurriculumGraph:
@@ -112,4 +114,41 @@ class InMemoryStore:
             sent = self._sent.get((lid, day), 0)
             out = compute(sent)
             self._sent[(lid, day)] = sent + len(out)
+            return out
+
+    def create_feynman(self, lid: str, node_id: str, opening: str, at: datetime) -> FeynmanSession:
+        with self._lock:
+            l = self._learners.get(lid)
+            if l is None or node_id not in self._graph.nodes:
+                raise NotFound(lid if l is None else node_id)
+            if not l.active:
+                raise ConsentRequired(lid)
+            s = FeynmanSession(str(uuid.uuid4()), lid, node_id, "acik", [Turn("yz", opening, at)], at)
+            self._feynman[s.id] = s
+            return copy.deepcopy(s)
+
+    def get_feynman(self, lid: str, sid: str) -> FeynmanSession | None:
+        with self._lock:
+            s = self._feynman.get(sid)
+            return copy.deepcopy(s) if s and s.learner_id == lid else None
+
+    def list_feynman(self, lid: str) -> list[FeynmanSession]:
+        with self._lock:
+            out = [copy.deepcopy(s) for s in self._feynman.values() if s.learner_id == lid]
+            return sorted(out, key=lambda s: s.started_at, reverse=True)
+
+    def mutate_feynman(self, lid: str, sid: str, fn: Callable[[FeynmanSession, Mastery], T]) -> T:
+        with self._lock:
+            l = self._learners.get(lid)
+            s = self._feynman.get(sid)
+            if l is None or s is None or s.learner_id != lid:
+                raise NotFound(sid)
+            if not l.active:
+                raise ConsentRequired(lid)
+            work, m = copy.deepcopy(s), copy.deepcopy(l.mastery.get(s.node_id, Mastery()))
+            before = m.p
+            out = fn(work, m)
+            self._feynman[sid] = work
+            if m.p != before:
+                l.mastery[s.node_id] = m
             return out

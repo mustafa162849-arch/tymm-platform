@@ -1,12 +1,9 @@
-import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
 from tymm.api import create_app
-from tymm.seed import seed_graph
-from tymm.store import InMemoryStore
 
 KEY = {"X-Editor-Key": "k3y"}
 
@@ -17,20 +14,6 @@ class Clock:
 
     def __call__(self):
         return self.now
-
-
-@pytest.fixture(params=["memory", pytest.param("pg", marks=pytest.mark.pg)])
-def store(request):
-    if request.param == "memory":
-        yield InMemoryStore(seed_graph())
-        return
-    admin_dsn, app_dsn = request.getfixturevalue("pg_db")
-    from tymm.db.bootstrap import create_tenant
-    from tymm.store.postgres import PostgresStore
-
-    s = PostgresStore(app_dsn, create_tenant(admin_dsn, f"t-{uuid.uuid4().hex[:6]}"), max_size=4)
-    yield s
-    s.close()
 
 
 @pytest.fixture()

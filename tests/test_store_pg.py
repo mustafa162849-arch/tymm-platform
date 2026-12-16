@@ -139,3 +139,41 @@ def test_migrations_idempotent_and_drift_detected(pg_db, tmp_path):
     (copy / "001_core.sql").write_text((copy / "001_core.sql").read_text() + "\n-- değişti\n")
     with pytest.raises(MigrationError, match="değiştirilmiş"):
         migrate(pg_db[0], copy)
+
+
+def test_feynman_concurrent_turns_bonus_applied_once(pg_db, tenant):
+    from tymm.feynman import RuleEvaluator, SessionClosed, opening, respond
+
+    store = PostgresStore(pg_db[1], tenant, max_size=8)
+    lid = store.create_learner("A", 7, 2000, True, NOW).id
+    with psycopg.connect(pg_db[0]) as conn:
+        conn.execute("INSERT INTO mastery_state(tenant_id, learner_id, node_id, p_known) "
+                     "SELECT %s, %s, id, 0.9 FROM curriculum_node WHERE code = 'frac_add_diff' "
+                     "ORDER BY id LIMIT 1", (tenant, lid))
+    s = store.create_feynman(lid, "frac_add_diff", opening("frac_add_diff"), NOW)
+    good = ("Paydaları farklı iki kesri toplamak için önce ortak payda buluruz. Her kesri genişletiriz, yani pay ve "
+            "paydayı aynı sayıyla çarparız. Bu bir denk kesir olur. Paydalar eşit olunca payları toplarız, payda "
+            "aynı kalır. Örneğin 1/2 + 1/3 = 5/6 olur.")
+    results: list[str] = []
+
+    def turn() -> None:
+        try:
+            store.mutate_feynman(lid, s.id, lambda x, m: respond(x, good, 1, NOW, RuleEvaluator(), m))
+            results.append("ok")
+        except SessionClosed:
+            results.append("kapali")
+
+    threads = [threading.Thread(target=turn) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == ["kapali"] * 5 + ["ok"]
+    learner = store.get_learner(lid)
+    assert learner is not None
+    assert learner.mastery["frac_add_diff"].p == pytest.approx(0.9 + 0.1 * 0.15)
+    other = create_tenant(pg_db[0], "baska")
+    spy = PostgresStore(pg_db[1], other, max_size=1)
+    assert spy.get_feynman(lid, s.id) is None and spy.list_feynman(lid) == []
+    spy.close()
+    store.close()

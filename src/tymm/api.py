@@ -17,6 +17,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from .author import AuthorError, ItemAuthor, author_from_env, build_request, generate_with_author
+from .feynman import RUBRICS, FeynmanEvaluator, FeynmanSession, RuleEvaluator, SessionClosed, opening, respond
 from .graph import remediation_plan
 from .learner import bkt, notify, planner, srs
 from .pipeline import STATES, ContentRecord, GenerationFailed, Signature, TransitionError, generate
@@ -24,6 +25,7 @@ from .seed import seed_graph, seed_rules
 from .store import ConsentRequired, InMemoryStore, InvalidChoice, Learner, Mastery, NotFound, Store
 
 MASTERY_THRESHOLD = 0.8
+FEYNMAN_REFRESH_DAYS = 30
 log = logging.getLogger("tymm.api")
 
 
@@ -56,6 +58,15 @@ class AuthorIn(BaseModel):
     context: Literal["none", "functional", "costume"] = "none"
 
 
+class FeynmanStartIn(BaseModel):
+    node_id: str = Field(min_length=1, max_length=64)
+
+
+class FeynmanTurnIn(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    duration_ms: int = Field(ge=0, le=3_600_000)
+
+
 class SignIn(BaseModel):
     reviewer_id: str = Field(min_length=1)
     stage: str
@@ -77,9 +88,11 @@ def create_app(
     editor_key: str | None = None,
     store: Store | None = None,
     author: ItemAuthor | None = None,
+    feynman_evaluator: FeynmanEvaluator | None = None,
 ) -> FastAPI:
     db: Store = store if store is not None else store_from_env()
     writer: ItemAuthor = author if author is not None else author_from_env()
+    judge: FeynmanEvaluator = feynman_evaluator or RuleEvaluator()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -264,12 +277,79 @@ def create_app(
                 new.append(planner.Task("yeni_konu", n, 20, "önkoşulları tamam, sıradaki konu"))
         return due, errs, new
 
+    def _feynman_task(l: Learner, now: datetime) -> planner.Task | None:
+        taught = {s.node_id for s in db.list_feynman(l.id)
+                  if s.assessment and s.assessment.passed and s.completed_at
+                  and (now - s.completed_at).days < FEYNMAN_REFRESH_DAYS}
+        for n, m in sorted(l.mastery.items(), key=lambda kv: -kv[1].p):
+            if m.p >= MASTERY_THRESHOLD and n in RUBRICS and n not in taught:
+                return planner.Task("feynman", n, 10, "ustalık kuruldu: bana öğret ile kalıcılaştır")
+        return None
+
+    def _session_out(s: FeynmanSession) -> dict[str, object]:
+        a = s.assessment
+        return {
+            "id": s.id, "node_id": s.node_id, "durum": s.status, "aktif_sure_ms": s.active_ms,
+            "ustalik_bonusu": s.mastery_bonus, "nedenler": s.reasons,
+            "turlar": [{"rol": t.role, "metin": t.text} for t in s.turns],
+            "degerlendirme": None if a is None else {
+                "puanlar": a.scores, "toplam": a.total, "gecti": a.passed,
+                "bosluklar": [{"tur": g.kind, "kod": g.code, "ayrinti": g.detail} for g in a.gaps],
+                "ornekler": [{"metin": e.text, "dogru": e.correct, "yanilgi": e.misconception} for e in a.examples],
+                "sorular": a.questions,
+            },
+        }
+
+    @app.post("/learners/{lid}/feynman", status_code=201)
+    def feynman_start(lid: str, body: FeynmanStartIn) -> dict[str, object]:
+        active_learner(lid)
+        if body.node_id not in RUBRICS or body.node_id not in graph.nodes:
+            raise HTTPException(422, "bu düğüm için Feynman rubriği yok")
+        try:
+            s = db.create_feynman(lid, body.node_id, opening(body.node_id), clock())
+        except ConsentRequired as exc:
+            raise HTTPException(403, "veli onayı bekleniyor: veri işlenemez") from exc
+        return _session_out(s)
+
+    @app.post("/learners/{lid}/feynman/{sid}/turns")
+    def feynman_turn(lid: str, sid: str, body: FeynmanTurnIn) -> dict[str, object]:
+        active_learner(lid)
+        now = clock()
+
+        def apply(s: FeynmanSession, m: Mastery) -> FeynmanSession:
+            respond(s, body.text, body.duration_ms, now, judge, m)
+            return s
+        try:
+            return _session_out(db.mutate_feynman(lid, sid, apply))
+        except NotFound as exc:
+            raise HTTPException(404, "oturum yok") from exc
+        except SessionClosed as exc:
+            raise HTTPException(409, "oturum tamamlandı") from exc
+        except ConsentRequired as exc:
+            raise HTTPException(403, "veli onayı bekleniyor: veri işlenemez") from exc
+
+    @app.get("/learners/{lid}/feynman/{sid}")
+    def feynman_get(lid: str, sid: str) -> dict[str, object]:
+        active_learner(lid)
+        s = db.get_feynman(lid, sid)
+        if s is None:
+            raise HTTPException(404, "oturum yok")
+        return _session_out(s)
+
+    @app.get("/learners/{lid}/teaching-cards")
+    def teaching_cards(lid: str) -> list[dict[str, object]]:
+        active_learner(lid)
+        return [{"id": s.id, "node_id": s.node_id, "toplam": s.assessment.total,
+                 "anlatim": " ".join(t.text for t in s.turns if t.role == "ogrenci"),
+                 "tarih": s.completed_at.isoformat() if s.completed_at else None}
+                for s in db.list_feynman(lid) if s.assessment and s.assessment.passed and s.status == "tamamlandi"]
+
     @app.get("/learners/{lid}/plan/today")
     def plan_today(lid: str, minutes: int = Query(60, ge=0, le=600)) -> dict[str, object]:
         l = active_learner(lid)
         now = clock()
         due, errs, new = _tasks(l, now)
-        plan = planner.daily_plan(minutes, due, errs, new[:2])
+        plan = planner.daily_plan(minutes, due, errs, new[:2], _feynman_task(l, now))
         days_missed = (now.date() - l.last_activity.date()).days if l.last_activity else 0
         out: dict[str, object] = {
             "kapasite_dk": plan.capacity_minutes, "not": plan.note,

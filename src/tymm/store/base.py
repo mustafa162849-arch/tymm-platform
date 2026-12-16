@@ -8,13 +8,16 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Protocol, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from ..graph import CurriculumGraph
 from ..learner import bkt
 from ..learner.notify import Notification
 from ..model import Item
 from ..pipeline import ContentRecord
+
+if TYPE_CHECKING:
+    from ..feynman.session import FeynmanSession
 
 T = TypeVar("T")
 
@@ -114,4 +117,19 @@ class Store(Protocol):
     def deliver_notifications(self, lid: str, day: date, at: datetime,
                               compute: Callable[[int], list[Notification]]) -> list[Notification]:
         """O gün gönderilmiş bildirim sayısını kilitli okuyup compute'a verir, sonucu kaydeder."""
+        ...
+
+    # Feynman
+    def create_feynman(self, lid: str, node_id: str, opening: str, at: datetime) -> FeynmanSession:
+        """NotFound (öğrenci/düğüm), ConsentRequired atar."""
+        ...
+
+    def get_feynman(self, lid: str, sid: str) -> FeynmanSession | None: ...
+
+    def list_feynman(self, lid: str) -> list[FeynmanSession]:
+        """Öğrencinin oturumları, yeniden eskiye."""
+        ...
+
+    def mutate_feynman(self, lid: str, sid: str, fn: Callable[[FeynmanSession, Mastery], T]) -> T:
+        """Öğrenciyi ve oturumu kilitler; fn oturumu ve o düğümün ustalığını değiştirebilir, ikisi tek işlemde yazılır."""
         ...

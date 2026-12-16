@@ -5,6 +5,7 @@ from datetime import date
 import pytest
 
 from tymm.seed import seed_graph, seed_rules
+from tymm.store import InMemoryStore
 
 ADMIN = os.environ.get("TYMM_PG_ADMIN_DSN")
 APP_ROLE, APP_PASSWORD = "tymm_app", "tymm_app_test"
@@ -50,3 +51,17 @@ def pg_db():
     yield dsn, _with_db(ADMIN, name, user=APP_ROLE, password=APP_PASSWORD)
     with psycopg.connect(ADMIN, autocommit=True) as admin:
         admin.execute(f"DROP DATABASE {name} WITH (FORCE)")
+
+
+@pytest.fixture(params=["memory", pytest.param("pg", marks=pytest.mark.pg)])
+def store(request):
+    if request.param == "memory":
+        yield InMemoryStore(seed_graph())
+        return
+    admin_dsn, app_dsn = request.getfixturevalue("pg_db")
+    from tymm.db.bootstrap import create_tenant
+    from tymm.store.postgres import PostgresStore
+
+    s = PostgresStore(app_dsn, create_tenant(admin_dsn, f"t-{uuid.uuid4().hex[:6]}"), max_size=4)
+    yield s
+    s.close()
