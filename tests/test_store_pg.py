@@ -215,3 +215,26 @@ def test_diagnostic_double_submit_records_one_attempt(pg_db, tenant):
         n = conn.execute("SELECT count(*) FROM attempt WHERE learner_id = %s AND context = 'tani'", (lid,)).fetchone()
     assert n is not None and n[0] == 1
     store.close()
+
+
+def test_sos_concurrent_escalations_one_tutor_one_assignment(pg_db, tenant):
+    store = PostgresStore(pg_db[1], tenant, max_size=10)
+    c = TestClient(create_app(clock=lambda: NOW, editor_key="k", store=store))
+    tid = c.post("/tutors", json={"name": "Hoca"}, headers=KEY).json()["id"]
+    c.post(f"/tutors/{tid}/presence", json={"online": True}, headers=KEY)
+    pairs = []
+    for _ in range(6):
+        lid = c.post("/learners", json={"name": "A", "grade": 7, "birth_year": 2000}).json()["id"]
+        pairs.append((lid, c.post(f"/learners/{lid}/sos", json={"text": "3x+4=19"}).json()["id"]))
+    threads = [threading.Thread(target=lambda p=p: c.post(f"/learners/{p[0]}/sos/{p[1]}/escalate")) for p in pairs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    states = [c.get(f"/learners/{lid}/sos/{sid}").json()["durum"] for lid, sid in pairs]
+    assert states.count("ogretmende") == 1 and states.count("kuyrukta") == 5
+    with psycopg.connect(pg_db[0]) as conn:
+        n = conn.execute("SELECT count(*) FROM sos_session WHERE tenant_id = %s AND status = 'ogretmende'",
+                         (tenant,)).fetchone()
+    assert n is not None and n[0] == 1
+    store.close()

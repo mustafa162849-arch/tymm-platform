@@ -56,7 +56,7 @@ def to_fraction(v: sp.Expr) -> Fraction:
     return Fraction(int(v.p), int(v.q))
 
 
-def _solutions_of(eq: str) -> set[Fraction]:
+def solutions_of(eq: str) -> set[Fraction]:
     lhs, _, rhs = eq.partition("=")
     sol = sp.solve(sp.Eq(safe_parse(lhs), safe_parse(rhs)), _X)
     return {to_fraction(sp.nsimplify(s)) for s in sol}
@@ -66,7 +66,7 @@ def steps_equivalent(before: str, after: str) -> bool:
     if "=" in before or "=" in after:
         if "=" not in before or "=" not in after:
             return False
-        return _solutions_of(before) == _solutions_of(after)
+        return solutions_of(before) == solutions_of(after)
     return bool(sp.simplify(safe_parse(before) - safe_parse(after)) == 0)
 
 
@@ -111,7 +111,7 @@ def _true_value(item: Item) -> Fraction:
     """Cevabı model çıktısından bağımsız olarak SymPy ile yeniden hesaplar."""
     if item.kind == "compute":
         return to_fraction(sp.nsimplify(safe_parse(item.answer_expr)))
-    sols = _solutions_of(item.answer_expr)
+    sols = solutions_of(item.answer_expr)
     if len(sols) != 1:
         raise ValueError(f"denklemin tek çözümü yok: {sols}")
     return next(iter(sols))
@@ -146,7 +146,7 @@ def _check_solution(sol: Solution, truth: Fraction, rep: VerifyReport) -> None:
             rep.fail(f"'{sol.strategy}' adım {k + 1} doğrulanamadı: {exc}")
     last = sol.steps[-1].after
     try:
-        final = _solutions_of(last).pop() if "=" in last else to_fraction(sp.nsimplify(safe_parse(last)))
+        final = solutions_of(last).pop() if "=" in last else to_fraction(sp.nsimplify(safe_parse(last)))
         if final != truth:
             rep.fail(f"'{sol.strategy}' son adım {final}, doğru cevap {truth}")
     except (UnsafeExpression, ValueError, KeyError) as exc:

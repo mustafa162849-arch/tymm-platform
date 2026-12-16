@@ -32,6 +32,9 @@ from ..learner import srs
 from ..learner.notify import Notification
 from ..model import Item
 from ..pipeline import ContentRecord, Signature, TransitionError
+from ..sos.session import SosSession, Tutor
+from ..sos.session import from_json as sos_from_json
+from ..sos.session import to_json as sos_to_json
 from .base import (
     AttemptOutcome,
     Conflict,
@@ -41,6 +44,7 @@ from .base import (
     Learner,
     Mastery,
     NotFound,
+    SosWorld,
 )
 from .serde import content_hash, item_from_json, item_to_json, report_from_json, report_to_json
 
@@ -277,12 +281,15 @@ class PostgresStore:
                     "SELECT n.code, m.p_known, m.stability_days, m.last_review FROM mastery_state m "
                     "JOIN curriculum_node n ON n.id = m.node_id WHERE m.learner_id = %s ORDER BY n.code", (u,)):
                 l.mastery[code] = Mastery(float(p), float(s), last)
-            l.errors = [ErrorEntry(r[0], r[1], r[2], r[3] == "kapandi") for r in conn.execute(
-                "SELECT i.content_key, n.code, mc.code, e.status FROM error_notebook_entry e "
-                "JOIN attempt a ON a.id = e.attempt_id JOIN item_version iv ON iv.id = a.item_version_id "
-                "JOIN item i ON i.id = iv.item_id JOIN curriculum_node n ON n.id = i.node_id "
+            l.errors = [ErrorEntry(r[0], r[1] or "", r[2], r[3] == "kapandi") for r in conn.execute(
+                "SELECT COALESCE(i.content_key, 'sos:' || so.id::text), COALESCE(n.code, sn.code), mc.code, e.status "
+                "FROM error_notebook_entry e "
+                "LEFT JOIN attempt a ON a.id = e.attempt_id LEFT JOIN item_version iv ON iv.id = a.item_version_id "
+                "LEFT JOIN item i ON i.id = iv.item_id LEFT JOIN curriculum_node n ON n.id = i.node_id "
+                "LEFT JOIN sos_session so ON so.id = e.sos_session_id "
+                "LEFT JOIN curriculum_node sn ON sn.id = so.node_id "
                 "LEFT JOIN misconception mc ON mc.id = e.misconception_id "
-                "WHERE e.learner_id = %s ORDER BY a.at, e.id", (u,))]
+                "WHERE e.learner_id = %s ORDER BY COALESCE(a.at, so.closed_at), e.id", (u,))]
             last_row = conn.execute("SELECT max(at) FROM attempt WHERE learner_id = %s", (u,)).fetchone()
             l.last_activity = last_row[0] if last_row else None
             return l
@@ -525,4 +532,82 @@ class PostgresStore:
                             {"olculen": len(mastery_writes(d)), "madde": len(d.answers)})
             conn.execute("UPDATE diagnostic_session SET status = %s, state = %s, active_ms = %s, completed_at = %s "
                          "WHERE id = %s", (d.status, Jsonb(to_json(d)), d.active_ms, d.completed_at, du))
+            return out
+
+    # ---------------- SOS ----------------
+    _SOS_COLS = ("SELECT s.id, s.learner_id, n.code, s.status, s.created_at, s.tutor_id, s.escalated_at, "
+                 "s.assigned_at, s.closed_at, s.state FROM sos_session s "
+                 "LEFT JOIN curriculum_node n ON n.id = s.node_id ")
+
+    @staticmethod
+    def _sos(r: tuple[Any, ...]) -> SosSession:
+        return sos_from_json(str(r[0]), str(r[1]), r[2], r[3], r[4], str(r[5]) if r[5] else None, r[6], r[7], r[8],
+                             r[9])
+
+    def create_sos(self, lid: str, make: Callable[[str], SosSession]) -> SosSession:
+        with self._tx() as conn:
+            learner, status = self._lock_learner(conn, lid)
+            if status != "aktif":
+                raise ConsentRequired(lid)
+            sid = uuid.uuid4()
+            s = make(str(sid))
+            s.learner_id = str(learner)
+            conn.execute("INSERT INTO sos_session(id, tenant_id, learner_id, node_id, status, state, created_at) "
+                         "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                         (sid, self._tenant, learner, self._node_uuid.get(s.node_id or ""), s.status,
+                          Jsonb(sos_to_json(s)), s.created_at))
+            return s
+
+    def get_sos(self, sid: str) -> SosSession | None:
+        su = _uuid(sid)
+        if su is None:
+            return None
+        with self._tx() as conn:
+            r = conn.execute(self._SOS_COLS + "WHERE s.id = %s", (su,)).fetchone()
+            return self._sos(r) if r else None
+
+    def create_tutor(self, name: str, subjects: list[str], capacity: int) -> Tutor:
+        with self._tx() as conn:
+            r = conn.execute("INSERT INTO account(tenant_id, display_name, role) VALUES (%s,%s,'ogretmen') "
+                             "RETURNING id", (self._tenant, name)).fetchone()
+            assert r is not None
+            conn.execute("INSERT INTO tutor_profile(account_id, tenant_id, subjects, capacity) VALUES (%s,%s,%s,%s)",
+                         (r[0], self._tenant, subjects, capacity))
+            return Tutor(str(r[0]), name, list(subjects), False, capacity)
+
+    def sos_tx(self, fn: Callable[[SosWorld], T], include: str | None = None) -> T:
+        inc = _uuid(include) if include else None
+        with self._tx() as conn:
+            # kiracı başına seri: eşleştirme ve kuyruk sırası yarışsız
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 7))", (self._tenant,))
+            tutors = {str(r[0]): Tutor(str(r[0]), r[1], list(r[2]), r[3], r[4], float(r[5]), r[6]) for r in conn.execute(
+                "SELECT t.account_id, a.display_name, t.subjects, t.online, t.capacity, t.rating_sum, t.rating_count "
+                "FROM tutor_profile t JOIN account a ON a.id = t.account_id ORDER BY t.account_id")}
+            rows = conn.execute(self._SOS_COLS + "WHERE s.status <> 'kapandi' OR s.id = %s ORDER BY s.created_at, s.id",
+                                (inc,)).fetchall()
+            sessions = {str(r[0]): self._sos(r) for r in rows}
+            before_s = {k: (v.status, v.tutor_id, sos_to_json(v)) for k, v in sessions.items()}
+            before_t = {k: (v.online, v.capacity, v.rating_sum, v.rating_count, tuple(v.subjects))
+                        for k, v in tutors.items()}
+            world = SosWorld(tutors, sessions)
+            out = fn(world)
+            for k, t in world.tutors.items():
+                if before_t.get(k) != (t.online, t.capacity, t.rating_sum, t.rating_count, tuple(t.subjects)):
+                    conn.execute("UPDATE tutor_profile SET online = %s, capacity = %s, rating_sum = %s, "
+                                 "rating_count = %s, subjects = %s WHERE account_id = %s",
+                                 (t.online, t.capacity, t.rating_sum, t.rating_count, t.subjects, uuid.UUID(k)))
+            for k, s in world.sessions.items():
+                if before_s.get(k) == (s.status, s.tutor_id, sos_to_json(s)):
+                    continue
+                conn.execute("UPDATE sos_session SET status = %s, tutor_id = %s, escalated_at = %s, assigned_at = %s, "
+                             "closed_at = %s, state = %s WHERE id = %s",
+                             (s.status, uuid.UUID(s.tutor_id) if s.tutor_id else None, s.escalated_at, s.assigned_at,
+                              s.closed_at, Jsonb(sos_to_json(s)), uuid.UUID(k)))
+                if before_s[k][0] != "kapandi" and s.status == "kapandi":
+                    for code in s.misconceptions:
+                        conn.execute("INSERT INTO error_notebook_entry(tenant_id, learner_id, sos_session_id, reason, "
+                                     "misconception_id) VALUES (%s,%s,%s,'yanilgi',%s)",
+                                     (self._tenant, uuid.UUID(s.learner_id), uuid.UUID(k), self._mis_uuid.get(code)))
+                    self._audit(conn, "sos_kapandi", "sos_session", k, None,
+                                {"tutor": s.tutor_id, "bekleme_sn": s.wait_seconds, "ipucu": s.hints_used})
             return out

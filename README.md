@@ -72,6 +72,22 @@ verir; `POST .../answers` cevabı alıp sonraki soruyu ya da sonucu döner; `POS
   (`GET .../learning-path?target=`).
 - IRT/Fisher bilgisiyle madde seçimi kalibrasyon verisi gelince (Faz 5); şimdilik sunulmamış ilk madde.
 
+## 7/24 SOS: Sokratik YZ -> nöbetçi öğretmen
+Öğrenci: `POST /learners/{id}/sos {"text"}` (veya `image_base64`, OCR sağlayıcısı yapılandırılmışsa),
+`.../hint`, `.../step {"text"}`, `.../escalate`, `.../board`, `.../close {"rewrite"}`, `.../rate {"stars"}`.
+Öğretmen (personel anahtarı = editör anahtarı, gerçek kimlik Faz 2): `POST /tutors`, `.../presence`,
+`GET /tutors/{id}/sessions`, `.../sessions/{sid}/board`, `.../finish`; `GET /sos/metrics`.
+- Problem metinden okunur (a·x ± b = c, a/b + c/d); okunamazsa dürüstçe öğretmene yönlendirir.
+- 3 seviyeli ipucu (ne veriliyor/isteniyor -> sonraki adım -> daha somut adım). Her ipucunun ara adımı SymPy ile
+  özgün probleme denk olmalı ve cevap değeri ipucunda geçmemeli; ikisinden biri tutmazsa ipucu verilmez.
+- Öğrencinin yazdığı adım denetlenir: doğru yönde / çözüldü / denk değil; yanlış adım bir yanılgı kuralının
+  ürettiği sonuçsa adlandırılır ve oturum kapanınca hata defterine yazılır. Kapanışta ikiz soru önerilir.
+- Eşleştirme: çevrimiçi, kapasitesi boş, ders uyumlu öğretmenler içinde puanı yüksek ve yükü az olan; kuyruk
+  FIFO; öğretmen boşalınca/çevrimiçi olunca otomatik atama. Bekleme 2 dk'yı aşacaksa dürüst tahmin.
+  Eşleştirme kiracı başına seri işlemle yapılır (eşzamanlı isteklerde çift atama yok, testli).
+- Ses/WebRTC odası `RealtimeProvider` arayüzünün arkasında; şu an sahte oda kimliği (`MockRealtime`). Paylaşılan
+  tahta şimdilik metin notları. OCR varsayılan kapalı (`NoOcr`).
+
 ## Henüz OLMAYANLAR
 - Program grafı ÖRNEK tohumdur (`seed.py`); resmî TYMM metni ve uzman doğrulaması gerekir.
 - Öğrenci/veli/editör kimlik doğrulaması yok (editör anahtarı var). Veli onayı şimdilik beyan

@@ -7,9 +7,10 @@ from .base import (
            Learner,
            Mastery,
            NotFound,
-           Store,
+           SosWorld,
+    Store,
 )
 from .memory import InMemoryStore
 
 __all__ = ["AttemptOutcome", "Conflict", "ConsentRequired", "ErrorEntry", "InMemoryStore", "InvalidChoice", "Learner",
-           "Mastery", "NotFound", "Store"]
+           "Mastery", "NotFound", "SosWorld", "Store"]
