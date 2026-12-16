@@ -50,3 +50,12 @@ Uzmanın hazırladığı JSON (`curriculum/ORNEK.json` biçimi: her düğümde r
 `python -m tymm.db import-curriculum dosya.json --dry-run` (tüm hatalar tek seferde listelenir).
 Yayına almak için dosyayı imaja koyup `TYMM_CURRICULUM_FILE=/yol/dosya.json` verin; `effective_date`'i
 2026-01-01'den sonra olan sürüm örnek tohumun yerine geçer. Soru bankası olmayan düğümlerin listesi: `curriculum_io.coverage`.
+
+## E-posta (doğrulama ve parola sıfırlama)
+
+Anahtar yokken bağlantılar yalnız uygulama loguna yazılır. Gerçek gönderim için ortam değişkenleri:
+- Resend: `RESEND_API_KEY` + `TYMM_MAIL_FROM="TYMM <no-reply@alanadiniz.com>"` (alan adı Resend'de doğrulanmış olmalı)
+- Brevo: `BREVO_API_KEY` + `TYMM_MAIL_FROM`
+- Genel SMTP: `TYMM_SMTP_HOST/PORT/USER/PASSWORD` (+ `TYMM_MAIL_FROM`)
+Sağlayıcıyı `TYMM_MAIL_PROVIDER=resend|brevo|smtp|console` ile zorlayabilirsiniz. API gönderimi arka planda yapılır,
+429/5xx'te 3 kez yeniden dener; eksik gönderen adresi açılışta hata verir (sessiz kayıp olmaz).
