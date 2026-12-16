@@ -27,7 +27,7 @@ from .db.bootstrap import create_tenant, load_curriculum
 from .db.migrate import grant_app_role, migrate
 from .seed import seed_graph
 
-APP_ROLE = "tymm_app"
+APP_ROLE = "tymm_app"          # TYMM_APP_ROLE ile değiştirilebilir (aynı kümede birden çok kurulum için)
 
 
 def _state(path: Path) -> dict[str, str]:
@@ -60,17 +60,18 @@ def wait_for_db(dsn: str, seconds: int = 60) -> None:
             time.sleep(1)
 
 
-def ensure_app_role(admin_dsn: str, password: str) -> None:
+def ensure_app_role(admin_dsn: str, password: str, role: str = APP_ROLE) -> None:
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
-        exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (APP_ROLE,)).fetchone()
+        exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
         verb = "ALTER" if exists else "CREATE"
         conn.execute(sql.SQL(verb + " ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {}").format(
-            sql.Identifier(APP_ROLE), sql.Literal(password)))
+            sql.Identifier(role), sql.Literal(password)))
 
 
 def bootstrap(admin_dsn: str, state_dir: Path, env: dict[str, str] | None = None) -> dict[str, str]:
     """Veritabanını hazırlar; uygulamanın ortam değişkenlerini döndürür (gizli değerler ilk seferde üretilir)."""
     src = dict(os.environ if env is None else env)
+    role = src.get("TYMM_APP_ROLE", APP_ROLE)
     path = state_dir / "state.json"
     st = _state(path)
     first = not st
@@ -81,8 +82,8 @@ def bootstrap(admin_dsn: str, state_dir: Path, env: dict[str, str] | None = None
 
     wait_for_db(admin_dsn)
     migrate(admin_dsn)
-    ensure_app_role(admin_dsn, st["app_password"])
-    grant_app_role(admin_dsn, APP_ROLE)
+    ensure_app_role(admin_dsn, st["app_password"], role)
+    grant_app_role(admin_dsn, role)
     load_curriculum(admin_dsn, seed_graph(), source_document="ÖRNEK-SEED", effective_date=date(2026, 1, 1))
     with psycopg.connect(admin_dsn) as conn:
         known = st.get("tenant_id") and conn.execute("SELECT 1 FROM tenant WHERE id = %s", (st["tenant_id"],)).fetchone()
@@ -91,7 +92,7 @@ def bootstrap(admin_dsn: str, state_dir: Path, env: dict[str, str] | None = None
     _write_state(path, st)
 
     d = {k: v for k, v in conninfo_to_dict(admin_dsn).items() if v is not None}
-    d.update(user=APP_ROLE, password=st["app_password"])
+    d.update(user=role, password=st["app_password"])
     out = {
         "TYMM_DATABASE_URL": make_conninfo(**d),  # type: ignore[arg-type]
         "TYMM_TENANT_ID": st["tenant_id"],
