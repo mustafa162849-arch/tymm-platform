@@ -46,6 +46,7 @@ from .base import (
     ErrorEntry,
     InvalidChoice,
     Learner,
+    LiveLesson,
     Mastery,
     NotFound,
     SosWorld,
@@ -844,6 +845,79 @@ class PostgresStore:
         with self._tx() as conn:
             return [self._assignment(r) for r in conn.execute(
                 self._ASSIGN_COLS + "WHERE a.classroom_id = %s ORDER BY a.created_at DESC, a.id", (cu,))]
+
+    _LESSON_COLS = "SELECT id, classroom_id, title, starts_at, duration_min, created_at, cancelled_at FROM live_lesson "
+
+    @staticmethod
+    def _lesson(r: tuple[Any, ...]) -> LiveLesson:
+        return LiveLesson(str(r[0]), str(r[1]), r[2], r[3], r[4], r[5], r[6])
+
+    def create_live_lesson(self, cid: str, title: str, starts_at: datetime, duration_min: int,
+                           at: datetime) -> LiveLesson:
+        cu = _uuid(cid)
+        with self._tx() as conn:
+            if cu is None or self._classroom(conn, cu) is None:
+                raise NotFound(cid)
+            r = conn.execute("INSERT INTO live_lesson(tenant_id, classroom_id, title, starts_at, duration_min, "
+                             "created_at) VALUES (%s,%s,%s,%s,%s,%s) RETURNING id",
+                             (self._tenant, cu, title, starts_at, duration_min, at)).fetchone()
+            assert r is not None
+            self._audit(conn, "canli_ders_olustu", "live_lesson", r[0], None, {"sinif": cid, "baslik": title})
+            return LiveLesson(str(r[0]), str(cu), title, starts_at, duration_min, at)
+
+    def get_live_lesson(self, lesson_id: str) -> LiveLesson | None:
+        lu = _uuid(lesson_id)
+        if lu is None:
+            return None
+        with self._tx() as conn:
+            r = conn.execute(self._LESSON_COLS + "WHERE id = %s", (lu,)).fetchone()
+            return None if r is None else self._lesson(r)
+
+    def list_live_lessons(self, cid: str) -> list[LiveLesson]:
+        cu = _uuid(cid)
+        if cu is None:
+            return []
+        with self._tx() as conn:
+            return [self._lesson(r) for r in conn.execute(
+                self._LESSON_COLS + "WHERE classroom_id = %s ORDER BY starts_at, id", (cu,))]
+
+    def learner_live_lessons(self, lid: str) -> list[LiveLesson]:
+        lu = _uuid(lid)
+        if lu is None:
+            return []
+        with self._tx() as conn:
+            return [self._lesson(r) for r in conn.execute(
+                self._LESSON_COLS + "WHERE cancelled_at IS NULL AND classroom_id IN "
+                "(SELECT classroom_id FROM classroom_member WHERE learner_id = %s) ORDER BY starts_at, id", (lu,))]
+
+    def cancel_live_lesson(self, lesson_id: str, at: datetime) -> LiveLesson:
+        lu = _uuid(lesson_id)
+        with self._tx() as conn:
+            r = None if lu is None else conn.execute(
+                "UPDATE live_lesson SET cancelled_at = COALESCE(cancelled_at, %s) WHERE id = %s "
+                "RETURNING id, classroom_id, title, starts_at, duration_min, created_at, cancelled_at",
+                (at, lu)).fetchone()
+            if r is None:
+                raise NotFound(lesson_id)
+            self._audit(conn, "canli_ders_iptal", "live_lesson", r[0], None, {})
+            return self._lesson(r)
+
+    def record_attendance(self, lesson_id: str, lid: str, at: datetime) -> bool:
+        lu, au = _uuid(lesson_id), _uuid(lid)
+        with self._tx() as conn:
+            if lu is None or au is None or conn.execute("SELECT 1 FROM live_lesson WHERE id = %s", (lu,)).fetchone() is None:
+                raise NotFound(lesson_id)
+            r = conn.execute("INSERT INTO live_attendance(tenant_id, lesson_id, learner_id, joined_at) "
+                             "VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING 1", (self._tenant, lu, au, at)).fetchone()
+            return r is not None
+
+    def attendance(self, lesson_id: str) -> dict[str, datetime]:
+        lu = _uuid(lesson_id)
+        if lu is None:
+            return {}
+        with self._tx() as conn:
+            return {str(r[0]): r[1] for r in conn.execute(
+                "SELECT learner_id, joined_at FROM live_attendance WHERE lesson_id = %s", (lu,))}
 
     def learner_assignments(self, lid: str) -> list[Assignment]:
         lu = _uuid(lid)

@@ -27,7 +27,7 @@ function detailOf(body: unknown): string | null {
   return null;
 }
 
-export async function request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+export async function request<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS);
   let resp: Response;
@@ -147,6 +147,11 @@ export interface Sos {
 
 const L = (lid: string) => `/learners/${encodeURIComponent(lid)}`;
 
+export type LiveLessonRow = {
+  id: string; sinif_id: string; baslik: string; baslangic: string; sure_dk: number;
+  durum: "planli" | "acik" | "bitti" | "iptal"; katildi?: boolean; katilan?: number; hedef?: number;
+};
+
 const C = (cid: string) => `/classrooms/${encodeURIComponent(cid)}`;
 const G = (gid: string) => `/guardians/${encodeURIComponent(gid)}`;
 
@@ -176,6 +181,15 @@ export const api = {
   classAssignments: (cid: string) => request<ClassAssignment[]>("GET", `${C(cid)}/assignments`),
   createAssignment: (cid: string, node_id: string, due: string, n_items: number) =>
     request<{ ogrenciler: string[] }>("POST", `${C(cid)}/assignments`, { node_id, due, n_items }),
+  classLessons: (cid: string) => request<LiveLessonRow[]>("GET", `${C(cid)}/live-lessons`),
+  createLesson: (cid: string, title: string, starts_at: string, duration_min: number) =>
+    request<LiveLessonRow>("POST", `${C(cid)}/live-lessons`, { title, starts_at, duration_min }),
+  cancelLesson: (cid: string, id: string) => request<LiveLessonRow>("DELETE", `${C(cid)}/live-lessons/${encodeURIComponent(id)}`),
+  teacherJoinLesson: (cid: string, id: string) =>
+    request<{ url: string }>("POST", `${C(cid)}/live-lessons/${encodeURIComponent(id)}/join`),
+  lessons: (lid: string) => request<LiveLessonRow[]>("GET", `${L(lid)}/live-lessons`),
+  joinLesson: (lid: string, id: string) =>
+    request<{ url: string }>("POST", `${L(lid)}/live-lessons/${encodeURIComponent(id)}/join`),
   nodes: () => request<NodeInfo[]>("GET", "/curriculum/nodes"),
   plan: (lid: string, minutes: number) => request<Plan>("GET", `${L(lid)}/plan/today?minutes=${minutes}`),
   nextItem: (lid: string) => request<Question>("GET", `${L(lid)}/next-item`),

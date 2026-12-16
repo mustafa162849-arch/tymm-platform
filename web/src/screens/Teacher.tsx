@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api, type Account, type Classroom, type NodeInfo } from "../api";
+import { TeacherLessons } from "./Live";
 import { AccountMenu, ErrorBox, Loading, VerifyBanner, percent, useAsync } from "../ui";
 
 const SYMBOL: Record<string, { s: string; label: string }> = {
@@ -198,6 +199,7 @@ export function Teacher({ account, nodes, onLogout }: { account: Account; nodes:
             <h1>{cls.ad}</h1>
             <Heat cid={cls.id} tick={tick} />
             <Assignments cid={cls.id} nodes={nodes} tick={tick} onChange={() => setTick((t) => t + 1)} />
+            <TeacherLessons cid={cls.id} />
             <JoinCode cid={cls.id} />
           </section>
         )}

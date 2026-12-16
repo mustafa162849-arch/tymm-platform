@@ -27,6 +27,7 @@ from .base import (
     ErrorEntry,
     InvalidChoice,
     Learner,
+    LiveLesson,
     Mastery,
     NotFound,
     SosWorld,
@@ -53,6 +54,8 @@ class InMemoryStore:
         self._mastery_log: dict[str, list[tuple[datetime, str, float]]] = {}
         self._classes: dict[str, Classroom] = {}
         self._assignments: dict[str, Assignment] = {}
+        self._lessons: dict[str, LiveLesson] = {}
+        self._attendance: dict[str, dict[str, datetime]] = {}
 
     def _log_mastery(self, lid: str, node: str, p: float, at: datetime) -> None:
         self._mastery_log.setdefault(lid, []).append((at, node, p))
@@ -401,6 +404,53 @@ class InMemoryStore:
         with self._lock:
             return sorted((a for a in self._assignments.values() if a.classroom_id == cid),
                           key=lambda a: a.created_at, reverse=True)
+
+    def create_live_lesson(self, cid: str, title: str, starts_at: datetime, duration_min: int,
+                           at: datetime) -> LiveLesson:
+        with self._lock:
+            if cid not in self._classes:
+                raise NotFound(cid)
+            ls = LiveLesson(str(uuid.uuid4()), cid, title, starts_at, duration_min, at)
+            self._lessons[ls.id] = ls
+            return ls
+
+    def get_live_lesson(self, lesson_id: str) -> LiveLesson | None:
+        with self._lock:
+            return self._lessons.get(lesson_id)
+
+    def list_live_lessons(self, cid: str) -> list[LiveLesson]:
+        with self._lock:
+            return sorted((x for x in self._lessons.values() if x.classroom_id == cid), key=lambda x: x.starts_at)
+
+    def learner_live_lessons(self, lid: str) -> list[LiveLesson]:
+        with self._lock:
+            mine = {c.id for c in self._classes.values() if lid in c.members}
+            return sorted((x for x in self._lessons.values() if x.classroom_id in mine and x.cancelled_at is None),
+                          key=lambda x: x.starts_at)
+
+    def cancel_live_lesson(self, lesson_id: str, at: datetime) -> LiveLesson:
+        with self._lock:
+            x = self._lessons.get(lesson_id)
+            if x is None:
+                raise NotFound(lesson_id)
+            if x.cancelled_at is None:
+                x = dataclasses.replace(x, cancelled_at=at)
+                self._lessons[lesson_id] = x
+            return x
+
+    def record_attendance(self, lesson_id: str, lid: str, at: datetime) -> bool:
+        with self._lock:
+            if lesson_id not in self._lessons:
+                raise NotFound(lesson_id)
+            seen = self._attendance.setdefault(lesson_id, {})
+            if lid in seen:
+                return False
+            seen[lid] = at
+            return True
+
+    def attendance(self, lesson_id: str) -> dict[str, datetime]:
+        with self._lock:
+            return dict(self._attendance.get(lesson_id, {}))
 
     def learner_assignments(self, lid: str) -> list[Assignment]:
         with self._lock:

@@ -232,6 +232,22 @@ test("öğretmen: sınıf, kodla katılım, ısı haritası, ödev ve öğrenci 
   await expect(sp.getByRole("heading", { name: "Öğretmeninden 1 ödev" })).toBeVisible();
   await sp.getByRole("link", { name: "Ödeve başla" }).click();
   await expect(sp.getByText("Öğretmen ödevi")).toBeVisible();
+
+  // Canlı ders: 5 dk sonra başlayacak ders pencere içindedir; öğrenci katılır, yoklama öğretmene yansır.
+  const soon = new Date(Date.now() + 5 * 60_000);
+  const local = new Date(soon.getTime() - soon.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+  await tp.getByLabel("Konu").fill("Kesirlere giriş");
+  await tp.getByLabel("Başlangıç").fill(local);
+  await tp.getByRole("button", { name: "Dersi planla" }).click();
+  await expect(tp.getByText("0/1 öğrenci katıldı")).toBeVisible();
+  await sp.getByRole("link", { name: "Bugün" }).click();
+  await sp.reload();
+  await expect(sp.getByRole("heading", { name: "Canlı ders" })).toBeVisible();
+  await sp.evaluate(() => { (window as unknown as { open: () => null }).open = () => null; });   // dış pencere açılmasın
+  await sp.getByRole("button", { name: "Derse katıl" }).click();
+  await expect(sp.getByRole("link", { name: /Pencere açılmadıysa/ })).toHaveAttribute("href", /^https:\/\/meet\.jit\.si\/tymm-/);
+  await tp.reload();
+  await expect(tp.getByText("1/1 öğrenci katıldı")).toBeVisible();
   expect(errors.filter((e) => !e.includes("/auth/register"))).toEqual([]);          // yanlış davet 403'ü beklenen
 });
 

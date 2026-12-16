@@ -128,6 +128,17 @@ class Assignment:
 
 
 @dataclass(frozen=True)
+class LiveLesson:
+    id: str
+    classroom_id: str
+    title: str
+    starts_at: datetime
+    duration_min: int
+    created_at: datetime
+    cancelled_at: datetime | None = None
+
+
+@dataclass(frozen=True)
 class AttemptOutcome:
     node_id: str
     correct: bool
@@ -228,6 +239,33 @@ class Store(Protocol):
 
     def learner_assignments(self, lid: str) -> list[Assignment]:
         """Öğrenciye atanmış ödevler, yeniden eskiye."""
+        ...
+
+    def create_live_lesson(self, cid: str, title: str, starts_at: datetime, duration_min: int,
+                           at: datetime) -> LiveLesson:
+        """Sınıf yoksa NotFound."""
+        ...
+
+    def get_live_lesson(self, lesson_id: str) -> LiveLesson | None: ...
+
+    def list_live_lessons(self, cid: str) -> list[LiveLesson]:
+        """Sınıfın dersleri, başlangıca göre artan."""
+        ...
+
+    def learner_live_lessons(self, lid: str) -> list[LiveLesson]:
+        """Öğrencinin üyesi olduğu sınıfların iptal edilmemiş dersleri, başlangıca göre artan."""
+        ...
+
+    def cancel_live_lesson(self, lesson_id: str, at: datetime) -> LiveLesson:
+        """Eşgüçlü. NotFound atar."""
+        ...
+
+    def record_attendance(self, lesson_id: str, lid: str, at: datetime) -> bool:
+        """İlk giriş zamanını yazar; ilk kez yazıldıysa True. Ders yoksa NotFound."""
+        ...
+
+    def attendance(self, lesson_id: str) -> dict[str, datetime]:
+        """Öğrenci kimliği -> ilk giriş zamanı."""
         ...
 
     def record_attempt(self, lid: str, item_id: str, chosen_index: int, duration_ms: int, at: datetime,
