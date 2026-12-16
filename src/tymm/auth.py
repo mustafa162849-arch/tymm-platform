@@ -111,8 +111,10 @@ class Signer:
 class LoginLimiter:
     """Başarısız denemeleri pencerede sayar; sınırı aşan anahtar pencere bitene kadar kilitli."""
 
-    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, clock: Callable[[], float] = time.time, *, max_fails: int = MAX_FAILS,
+                 window: float = FAIL_WINDOW) -> None:
         self._clock, self._lock = clock, threading.Lock()
+        self._max, self._window = max_fails, window
         self._fails: dict[str, deque[float]] = {}
 
     def blocked(self, key: str) -> bool:
@@ -121,12 +123,12 @@ class LoginLimiter:
             if q is None:
                 return False
             now = self._clock()
-            while q and q[0] < now - FAIL_WINDOW:
+            while q and q[0] < now - self._window:
                 q.popleft()
             if not q:
                 del self._fails[key]
                 return False
-            return len(q) >= MAX_FAILS
+            return len(q) >= self._max
 
     def fail(self, key: str) -> None:
         with self._lock:

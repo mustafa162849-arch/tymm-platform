@@ -206,6 +206,11 @@ class Store(Protocol):
         """epoch'u artırır. NotFound atar."""
         ...
 
+    def delete_account(self, aid: str, at: datetime) -> None:
+        """KVKK silme: kimlik alanlarını anonimleştirir (e-posta, parola, ad, doğum yılı), hesabı
+        'silindi' yapar, oturumları düşürür. Öğrenme/sipariş kayıtları anonim kalır. NotFound atar."""
+        ...
+
     def mark_verified(self, aid: str, at: datetime) -> None:
         """Eşgüçlü. NotFound atar."""
         ...

@@ -148,6 +148,15 @@ class InMemoryStore:
                 raise NotFound(aid)
             self._creds[aid] = dataclasses.replace(c, epoch=c.epoch + 1)
 
+    def delete_account(self, aid: str, at: datetime) -> None:
+        with self._lock:
+            c = self._creds.pop(aid, None)
+            if c is None:
+                raise NotFound(aid)
+            if c.email:
+                self._by_email.pop(c.email.lower(), None)
+            self._learners.pop(aid, None)
+
     def mark_verified(self, aid: str, at: datetime) -> None:
         with self._lock:
             c = self._creds.get(aid)

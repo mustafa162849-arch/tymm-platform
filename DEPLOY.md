@@ -67,3 +67,11 @@ Mağaza bilgileri ortam değişkeni olarak verilir (kodda/depoda tutulmaz): `PAY
 PayTR panelinde **Bildirim URL**: `https://<adresiniz>/paytr/callback` (yalnız doğru hash'e "OK" döner, yinelenenler tek kez uygulanır).
 Fiyatlar: `TYMM_PLANS='[{"code":"aylik","name":"TYMM Plus (aylık)","tl":"149.00","days":31}]'` (varsayılanlar yer tutucudur).
 Ücretsiz plan sınırı için `TYMM_PAYWALL=on` (günde 10 soru; öğretmen ödevi ve abonelik sınırsız). Kapalıyken ödeme yalnız abonelik kaydı tutar.
+
+## Güvenlik ve KVKK notları
+
+- Giriş: 5 hatalı denemede (e-posta + IP) 15 dk kilit. Not: saldırgan bilinen bir e-postayı kilitleyebilir; bu bilinçli takas (hesap ele geçirmeye karşı).
+- Kayıt: IP başına saatte `TYMM_REGISTER_PER_HOUR` (varsayılan 20) deneme; davet kodu tahminini de sınırlar.
+- İstemci IP'si yalnızca uvicorn'un çözdüğü bağlantı adresidir (`--proxy-headers`); `X-Forwarded-For` başlığı uygulamada ayrıca okunmaz.
+- HTTPS adreste `Strict-Transport-Security` gönderilir; JSON gövdeleri 256 KB ile sınırlıdır (413).
+- KVKK: `GET /auth/me/export` hesap + öğrenme verisini JSON verir; `DELETE /auth/me` (gövde: `{"password": …}`) hesabı anonimleştirir (e-posta, ad, parola, doğum yılı silinir; oturumlar düşer; sipariş kayıtları yasal saklama için anonim kalır).
