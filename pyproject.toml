@@ -1,0 +1,30 @@
+[project]
+name = "tymm"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["sympy>=1.12", "z3-solver>=4.12", "fastapi>=0.110", "pydantic>=2.5"]
+
+[project.optional-dependencies]
+dev = ["pytest", "httpx", "ruff", "mypy", "psycopg2-binary"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+markers = ["pg: gerçek PostgreSQL gerektirir (TYMM_PG_DSN)"]
+
+[tool.ruff]
+line-length = 110
+src = ["src", "tests"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "src"
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["sympy", "sympy.*", "z3"]
+ignore_missing_imports = true
