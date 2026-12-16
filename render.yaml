@@ -1,0 +1,24 @@
+# Render Blueprint: tek tikla canli. PostgreSQL dahil; gizli degerler otomatik uretilir.
+databases:
+  - name: tymm-db
+    plan: free
+    databaseName: tymm
+services:
+  - type: web
+    name: tymm
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: TYMM_PG_ADMIN_DSN
+        fromDatabase: { name: tymm-db, property: connectionString }
+      - key: TYMM_AUTH_SECRET
+        generateValue: true
+      - key: TYMM_TEACHER_INVITE
+        generateValue: true
+      - key: TYMM_EDITOR_KEY
+        generateValue: true
+      - key: TYMM_STATE_DIR
+        value: /tmp/tymm
+      - key: TYMM_AUTHOR
+        value: mock
