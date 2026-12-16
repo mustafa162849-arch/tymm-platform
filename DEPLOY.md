@@ -43,3 +43,10 @@ ve uygulama rolü parolası yeniden üretilir; veri kaybolmaz.
 ## Bilinen sınırlar
 Giriş denemesi kilidi süreç içidir; birden çok uygulama kopyası çalıştırırsanız ters vekilde de hız sınırı koyun.
 Resmî TYMM metni yüklenene kadar program grafı örnek veridir.
+
+## Resmî program grafı yükleme
+
+Uzmanın hazırladığı JSON (`curriculum/ORNEK.json` biçimi: her düğümde resmî `source_ref` zorunlu) önce denenir:
+`python -m tymm.db import-curriculum dosya.json --dry-run` (tüm hatalar tek seferde listelenir).
+Yayına almak için dosyayı imaja koyup `TYMM_CURRICULUM_FILE=/yol/dosya.json` verin; `effective_date`'i
+2026-01-01'den sonra olan sürüm örnek tohumun yerine geçer. Soru bankası olmayan düğümlerin listesi: `curriculum_io.coverage`.

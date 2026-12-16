@@ -1,0 +1,11 @@
+{
+  "source_document": "ÖRNEK (resmî metin değildir)",
+  "effective_date": "2026-09-01",
+  "nodes": [
+    {"id": "int_ops", "kind": "kavram", "name": "Tam sayılarla dört işlem", "grade": 6, "source_ref": "ÖRNEK: resmî kazanım kodu buraya"},
+    {"id": "eq_one_step", "kind": "kavram", "name": "Tek adımlı denklem", "grade": 7, "source_ref": "ÖRNEK: resmî kazanım kodu buraya"}
+  ],
+  "edges": [
+    {"src": "int_ops", "dst": "eq_one_step", "kind": "onkosul", "weight": 0.8}
+  ]
+}

@@ -69,3 +69,19 @@ def test_bootstrap_reuses_tenant_when_state_is_lost(admin_db, tmp_path):
     a = bootstrap(admin_db, tmp_path / "a", env=_env(admin_db))
     b = bootstrap(admin_db, tmp_path / "b", env=_env(admin_db))  # kalıcı disk yok: state.json sıfırlandı
     assert a["TYMM_TENANT_ID"] == b["TYMM_TENANT_ID"]
+
+
+def test_bootstrap_loads_official_curriculum_file(admin_db, tmp_path):
+    from tymm.deploy import bootstrap
+    from tymm.store.postgres import PostgresStore
+
+    doc = {"source_document": "TEST-RESMI", "effective_date": "2026-09-01",
+           "nodes": [{"id": "x1", "kind": "kavram", "name": "X", "grade": 6, "source_ref": "M.6.1"}], "edges": []}
+    f = tmp_path / "p.json"
+    f.write_text(json.dumps(doc), encoding="utf-8")
+    out = bootstrap(admin_db, tmp_path / "st", env={**_env(admin_db), "TYMM_CURRICULUM_FILE": str(f)})
+    s = PostgresStore(out["TYMM_DATABASE_URL"], out["TYMM_TENANT_ID"], max_size=2)
+    try:
+        assert set(s.graph.nodes) == {"x1"}     # yürürlük tarihi daha yeni olan sürüm geçerli
+    finally:
+        s.close()
