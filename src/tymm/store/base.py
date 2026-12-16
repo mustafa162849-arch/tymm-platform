@@ -19,6 +19,7 @@ from ..pipeline import ContentRecord
 if TYPE_CHECKING:
     from ..diagnostic import DiagnosticSession
     from ..feynman.session import FeynmanSession
+    from ..sos.session import SosSession, Tutor
 
 T = TypeVar("T")
 
@@ -71,6 +72,13 @@ class Learner:
     @property
     def active(self) -> bool:
         return self.guardian_approved
+
+
+@dataclass
+class SosWorld:
+    """SOS işlemi görünümü: tüm öğretmenler ve kapanmamış oturumlar (+ istenen oturum). Kiracı başına seri."""
+    tutors: dict[str, Tutor]
+    sessions: dict[str, SosSession]
 
 
 @dataclass(frozen=True)
@@ -151,4 +159,18 @@ class Store(Protocol):
     def mutate_diagnostic(self, lid: str, did: str, fn: Callable[[DiagnosticSession], T]) -> T:
         """Kilitler, fn'yi uygular, durumu yazar. Yeni cevaplar attempt (context='tani') ve yanılgılı olanlar hata
         defteri olarak eklenir; oturum bu çağrıda tamamlandıysa ölçülen ÖÇ'lerin ustalığı yazılır."""
+        ...
+
+    # SOS
+    def create_sos(self, lid: str, make: Callable[[str], SosSession]) -> SosSession:
+        """NotFound, ConsentRequired atar."""
+        ...
+
+    def get_sos(self, sid: str) -> SosSession | None: ...
+
+    def create_tutor(self, name: str, subjects: list[str], capacity: int) -> Tutor: ...
+
+    def sos_tx(self, fn: Callable[[SosWorld], T], include: str | None = None) -> T:
+        """Kiracı düzeyinde seri işlem: fn dünyayı değiştirir, değişen oturum/öğretmenler yazılır. Kapanan
+        oturumdaki yanılgılar hata defterine eklenir."""
         ...

@@ -14,6 +14,7 @@ from ..graph import CurriculumGraph
 from ..learner.notify import Notification
 from ..model import Item
 from ..pipeline import ContentRecord
+from ..sos.session import SosSession, Tutor
 from .base import (
     AttemptOutcome,
     Conflict,
@@ -23,6 +24,7 @@ from .base import (
     Learner,
     Mastery,
     NotFound,
+    SosWorld,
 )
 
 T = TypeVar("T")
@@ -37,6 +39,8 @@ class InMemoryStore:
         self._sent: dict[tuple[str, date], int] = {}
         self._feynman: dict[str, FeynmanSession] = {}
         self._diag: dict[str, DiagnosticSession] = {}
+        self._sos: dict[str, SosSession] = {}
+        self._tutors: dict[str, Tutor] = {}
 
     @property
     def graph(self) -> CurriculumGraph:
@@ -208,4 +212,42 @@ class InMemoryStore:
                     m.p, m.last = p, work.completed_at
                     l.mastery[node] = m
             self._diag[did] = work
+            return out
+
+    def create_sos(self, lid: str, make: Callable[[str], SosSession]) -> SosSession:
+        with self._lock:
+            l = self._learners.get(lid)
+            if l is None:
+                raise NotFound(lid)
+            if not l.active:
+                raise ConsentRequired(lid)
+            s = make(str(uuid.uuid4()))
+            self._sos[s.id] = s
+            return copy.deepcopy(s)
+
+    def get_sos(self, sid: str) -> SosSession | None:
+        with self._lock:
+            s = self._sos.get(sid)
+            return copy.deepcopy(s) if s else None
+
+    def create_tutor(self, name: str, subjects: list[str], capacity: int) -> Tutor:
+        with self._lock:
+            t = Tutor(str(uuid.uuid4()), name, list(subjects), False, capacity)
+            self._tutors[t.id] = t
+            return copy.deepcopy(t)
+
+    def sos_tx(self, fn: Callable[[SosWorld], T], include: str | None = None) -> T:
+        with self._lock:
+            sessions = {k: v for k, v in self._sos.items() if v.status != "kapandi" or k == include}
+            world = SosWorld(copy.deepcopy(self._tutors), copy.deepcopy(sessions))
+            out = fn(world)
+            for sid, s in world.sessions.items():
+                old = self._sos.get(sid)
+                if old is not None and old.status != "kapandi" and s.status == "kapandi":
+                    l = self._learners.get(s.learner_id)
+                    if l is not None:
+                        for code in s.misconceptions:
+                            l.errors.append(ErrorEntry(f"sos:{sid}", s.node_id or "", code))
+                self._sos[sid] = s
+            self._tutors.update(world.tutors)
             return out

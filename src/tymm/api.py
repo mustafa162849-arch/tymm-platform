@@ -24,7 +24,19 @@ from .learner import bkt, notify, planner, srs
 from .model import Item
 from .pipeline import STATES, ContentRecord, GenerationFailed, Signature, TransitionError, generate
 from .seed import seed_graph, seed_rules
-from .store import Conflict, ConsentRequired, InMemoryStore, InvalidChoice, Learner, Mastery, NotFound, Store
+from .sos import session as sos
+from .sos.providers import MockRealtime, NoOcr, OcrProvider, ProviderUnavailable, RealtimeProvider
+from .store import (
+    Conflict,
+    ConsentRequired,
+    InMemoryStore,
+    InvalidChoice,
+    Learner,
+    Mastery,
+    NotFound,
+    SosWorld,
+    Store,
+)
 
 MASTERY_THRESHOLD = 0.8
 FEYNMAN_REFRESH_DAYS = 30
@@ -75,6 +87,34 @@ class DiagnosticAnswerIn(BaseModel):
     duration_ms: int = Field(ge=0, le=3_600_000)
 
 
+class SosIn(BaseModel):
+    text: str | None = Field(default=None, min_length=1, max_length=2000)
+    image_base64: str | None = Field(default=None, max_length=8_000_000)
+    mime: str = Field(default="image/jpeg", pattern=r"^image/(jpeg|png|webp)$")
+
+
+class TextIn(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class SosCloseIn(BaseModel):
+    rewrite: str | None = Field(default=None, max_length=4000)
+
+
+class RateIn(BaseModel):
+    stars: int = Field(ge=1, le=5)
+
+
+class TutorIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    subjects: list[str] = Field(default_factory=lambda: ["matematik"], max_length=20)
+    capacity: int = Field(default=1, ge=1, le=5)
+
+
+class PresenceIn(BaseModel):
+    online: bool
+
+
 class SignIn(BaseModel):
     reviewer_id: str = Field(min_length=1)
     stage: str
@@ -97,10 +137,14 @@ def create_app(
     store: Store | None = None,
     author: ItemAuthor | None = None,
     feynman_evaluator: FeynmanEvaluator | None = None,
+    ocr: OcrProvider | None = None,
+    realtime: RealtimeProvider | None = None,
 ) -> FastAPI:
     db: Store = store if store is not None else store_from_env()
     writer: ItemAuthor = author if author is not None else author_from_env()
     judge: FeynmanEvaluator = feynman_evaluator or RuleEvaluator()
+    reader: OcrProvider = ocr or NoOcr()
+    rooms: RealtimeProvider = realtime or MockRealtime()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -444,6 +488,199 @@ def create_app(
         except GraphError as exc:
             raise HTTPException(422, "bilinmeyen hedef") from exc
         return [vars(s) for s in steps]
+
+    # ---------------- SOS ----------------
+    def _dispatch(w: SosWorld, at: datetime) -> None:
+        sos.dispatch(list(w.tutors.values()), list(w.sessions.values()), at,
+                     lambda s, t: rooms.create_room(s.id, t.id))
+
+    def _sos_out(s: sos.SosSession, w: SosWorld | None = None) -> dict[str, object]:
+        out: dict[str, object] = {
+            "id": s.id, "durum": s.status, "dugum": s.node_id, "ipucu_sayisi": s.hints_used,
+            "ogretmen": s.tutor_id, "oda": s.room, "bekleme_sn": s.wait_seconds, "yanilgilar": s.misconceptions,
+            "olaylar": [{"tur": e.kind, "kimden": e.by, "metin": e.text, **e.meta} for e in s.events],
+        }
+        if w is not None and s.status == "kuyrukta":
+            out["kuyruk"] = sos.wait_estimate(list(w.tutors.values()), list(w.sessions.values()), s)
+        return out
+
+    def _own(lid: str, sid: str, w: SosWorld) -> sos.SosSession:
+        s = w.sessions.get(sid)
+        if s is None or s.learner_id != lid:
+            raise NotFound(sid)
+        return s
+
+    def _sos_call(lid: str, sid: str, fn: Callable[[SosWorld, sos.SosSession], dict[str, object]]) -> dict[str, object]:
+        active_learner(lid)
+        try:
+            return db.sos_tx(lambda w: fn(w, _own(lid, sid, w)), include=sid)
+        except NotFound as exc:
+            raise HTTPException(404, "SOS oturumu yok") from exc
+        except sos.SosStateError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/learners/{lid}/sos", status_code=201)
+    def sos_open(lid: str, body: SosIn) -> dict[str, object]:
+        active_learner(lid)
+        text = body.text
+        if text is None and body.image_base64:
+            import base64
+            import binascii
+
+            try:
+                text = reader.read(base64.b64decode(body.image_base64, validate=True), body.mime)
+            except ProviderUnavailable as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except binascii.Error as exc:
+                raise HTTPException(422, "görsel okunamadı") from exc
+        if not text:
+            raise HTTPException(422, "soru metni veya görseli gerekli")
+        now, question = clock(), text
+        try:
+            s = db.create_sos(lid, lambda sid: sos.open_session(sid, lid, question, now))
+        except ConsentRequired as exc:
+            raise HTTPException(403, "veli onayı bekleniyor: veri işlenemez") from exc
+        return _sos_out(s)
+
+    @app.get("/learners/{lid}/sos/{sid}")
+    def sos_get(lid: str, sid: str) -> dict[str, object]:
+        return _sos_call(lid, sid, lambda w, s: _sos_out(s, w))
+
+    @app.post("/learners/{lid}/sos/{sid}/hint")
+    def sos_hint(lid: str, sid: str) -> dict[str, object]:
+        def fn(w: SosWorld, s: sos.SosSession) -> dict[str, object]:
+            h = sos.next_hint(s, clock())
+            out = _sos_out(s, w)
+            out["ipucu"] = None if h is None else {"seviye": h.level, "metin": h.text}
+            if h is None:
+                out["oneri"] = "İpuçları bitti. İstersen bir öğretmene bağlanabilirsin."
+            return out
+        return _sos_call(lid, sid, fn)
+
+    @app.post("/learners/{lid}/sos/{sid}/step")
+    def sos_step(lid: str, sid: str, body: TextIn) -> dict[str, object]:
+        def fn(w: SosWorld, s: sos.SosSession) -> dict[str, object]:
+            r = sos.submit_step(s, body.text, clock())
+            out = _sos_out(s, w)
+            out["adim"] = {"sonuc": r.verdict, "mesaj": r.message, "yanilgi": r.misconception}
+            return out
+        return _sos_call(lid, sid, fn)
+
+    @app.post("/learners/{lid}/sos/{sid}/escalate")
+    def sos_escalate(lid: str, sid: str) -> dict[str, object]:
+        def fn(w: SosWorld, s: sos.SosSession) -> dict[str, object]:
+            now = clock()
+            sos.escalate(s, now)
+            _dispatch(w, now)
+            return _sos_out(s, w)
+        return _sos_call(lid, sid, fn)
+
+    @app.post("/learners/{lid}/sos/{sid}/board")
+    def sos_board_student(lid: str, sid: str, body: TextIn) -> dict[str, object]:
+        def fn(w: SosWorld, s: sos.SosSession) -> dict[str, object]:
+            sos.board_note(s, body.text, "ogrenci", clock())
+            return _sos_out(s, w)
+        return _sos_call(lid, sid, fn)
+
+    @app.post("/learners/{lid}/sos/{sid}/close")
+    def sos_close(lid: str, sid: str, body: SosCloseIn) -> dict[str, object]:
+        def fn(w: SosWorld, s: sos.SosSession) -> dict[str, object]:
+            now = clock()
+            sos.close(s, body.rewrite, now)
+            _dispatch(w, now)              # boşalan öğretmene kuyruktaki ilk öğrenci
+            return _sos_out(s, w)
+        out = _sos_call(lid, sid, fn)
+        node = out.get("dugum")
+        if node:
+            seen = {s.item_id for s in (get_learner(lid).errors or [])}
+            twin = next((i for i in db.published_items() if i.node_id == node and i.id not in seen), None)
+            out["ikiz_soru"] = _question(twin)
+        return out
+
+    @app.post("/learners/{lid}/sos/{sid}/rate")
+    def sos_rate(lid: str, sid: str, body: RateIn) -> dict[str, object]:
+        def fn(w: SosWorld, s: sos.SosSession) -> dict[str, object]:
+            t = w.tutors.get(s.tutor_id or "")
+            if t is None:
+                raise sos.SosStateError("puanlanacak öğretmen yok")
+            sos.rate(s, body.stars, t, clock())
+            return _sos_out(s, w)
+        return _sos_call(lid, sid, fn)
+
+    @app.post("/tutors", status_code=201, dependencies=[Depends(require_editor)])
+    def tutor_create(body: TutorIn) -> dict[str, object]:
+        t = db.create_tutor(body.name, body.subjects, body.capacity)
+        return {"id": t.id, "ad": t.name, "dersler": t.subjects, "kapasite": t.capacity}
+
+    def _tutor(w: SosWorld, tid: str) -> sos.Tutor:
+        t = w.tutors.get(tid)
+        if t is None:
+            raise NotFound(tid)
+        return t
+
+    @app.post("/tutors/{tid}/presence", dependencies=[Depends(require_editor)])
+    def tutor_presence(tid: str, body: PresenceIn) -> dict[str, object]:
+        def fn(w: SosWorld) -> dict[str, object]:
+            t = _tutor(w, tid)
+            t.online = body.online
+            if body.online:
+                _dispatch(w, clock())
+            mine = [s.id for s in w.sessions.values() if s.tutor_id == tid and s.status == "ogretmende"]
+            return {"id": tid, "cevrimici": t.online, "aktif_oturumlar": mine}
+        try:
+            return db.sos_tx(fn)
+        except NotFound as exc:
+            raise HTTPException(404, "öğretmen yok") from exc
+
+    @app.get("/tutors/{tid}/sessions", dependencies=[Depends(require_editor)])
+    def tutor_sessions(tid: str) -> list[dict[str, object]]:
+        def fn(w: SosWorld) -> list[dict[str, object]]:
+            _tutor(w, tid)
+            return [_sos_out(s) for s in w.sessions.values() if s.tutor_id == tid and s.status == "ogretmende"]
+        try:
+            return db.sos_tx(fn)
+        except NotFound as exc:
+            raise HTTPException(404, "öğretmen yok") from exc
+
+    def _tutor_call(tid: str, sid: str, fn: Callable[[SosWorld, sos.SosSession], dict[str, object]]
+                    ) -> dict[str, object]:
+        def wrap(w: SosWorld) -> dict[str, object]:
+            _tutor(w, tid)
+            s = w.sessions.get(sid)
+            if s is None or s.tutor_id != tid:
+                raise NotFound(sid)
+            return fn(w, s)
+        try:
+            return db.sos_tx(wrap, include=sid)
+        except NotFound as exc:
+            raise HTTPException(404, "oturum yok") from exc
+        except sos.SosStateError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/tutors/{tid}/sessions/{sid}/board", dependencies=[Depends(require_editor)])
+    def sos_board_tutor(tid: str, sid: str, body: TextIn) -> dict[str, object]:
+        def fn(w: SosWorld, s: sos.SosSession) -> dict[str, object]:
+            sos.board_note(s, body.text, "ogretmen", clock())
+            return _sos_out(s)
+        return _tutor_call(tid, sid, fn)
+
+    @app.post("/tutors/{tid}/sessions/{sid}/finish", dependencies=[Depends(require_editor)])
+    def sos_finish(tid: str, sid: str) -> dict[str, object]:
+        def fn(w: SosWorld, s: sos.SosSession) -> dict[str, object]:
+            now = clock()
+            sos.close(s, None, now)
+            _dispatch(w, now)
+            return _sos_out(s)
+        return _tutor_call(tid, sid, fn)
+
+    @app.get("/sos/metrics", dependencies=[Depends(require_editor)])
+    def sos_metrics() -> dict[str, object]:
+        def fn(w: SosWorld) -> dict[str, object]:
+            ss = list(w.sessions.values())
+            return {"kuyruk": sum(s.status == "kuyrukta" for s in ss),
+                    "aktif": sum(s.status == "ogretmende" for s in ss),
+                    "cevrimici_ogretmen": sum(t.online for t in w.tutors.values())}
+        return db.sos_tx(fn)
 
     @app.get("/learners/{lid}/plan/today")
     def plan_today(lid: str, minutes: int = Query(60, ge=0, le=600)) -> dict[str, object]:
